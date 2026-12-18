@@ -63,6 +63,31 @@ export SMTP_USER=...
 export SMTP_PASSWORD=...
 ```
 
+## Access control and network exposure
+
+Grafana and Prometheus are **not** exposed to the public internet. By default the stack binds their ports to `127.0.0.1` (localhost) / private interfaces only. Production access must go through a controlled network path — a VPN, a bastion host, or an SSH tunnel — and must be authenticated and authorized.
+
+```bash
+# Example: reach Grafana/Prometheus through an SSH tunnel to the bastion
+ssh -L 3001:127.0.0.1:3001 -L 9090:127.0.0.1:9090 ops@bastion.example.com
+```
+
+### Required credentials
+
+There are no default or shared admin credentials. Grafana and Prometheus refuse to start unless strong credentials are supplied via environment variables:
+
+```bash
+export GRAFANA_ADMIN_USER=grafana-admin
+export GRAFANA_PASSWORD="$(openssl rand -base64 32)"   # strong, unique, stored in a secret manager
+export PROMETHEUS_USER=prometheus
+export PROMETHEUS_PASSWORD="$(openssl rand -base64 32)"
+```
+
+- Never commit these values or reuse the legacy `admin` / `admin` defaults.
+- Anonymous access must remain disabled (`GF_AUTH_ANONYMOUS_ENABLED=false`); Grafana requires login for all routes.
+- Prometheus must be fronted by an authenticating reverse proxy (or equivalent) using `PROMETHEUS_USER` / `PROMETHEUS_PASSWORD`.
+- Do not publish listener ports on `0.0.0.0` or any public interface. Deployment validation rejects default passwords and public listener exposure, so a misconfigured deployment fails before it is promoted.
+
 ## Run
 
 ```bash
@@ -71,12 +96,14 @@ docker compose -f docker-compose.yml -f monitoring/docker-compose.monitoring.yml
 
 # Or standalone
 cd monitoring
-docker compose -f docker-compose.monitoring.yml up
+docker compose -f monitoring/docker-compose.monitoring.yml up
 ```
 
 ## Dashboards
 
-- Grafana: http://localhost:3001 (admin / `$GRAFANA_PASSWORD`)
-- Prometheus: http://localhost:9090
-- Alertmanager: http://localhost:9093
-- Blackbox Exporter: http://localhost:9115
+All consoles are bound to localhost/private interfaces and require authentication. Access them only through the controlled network path described above.
+
+- Grafana: http://127.0.0.1:3001 (login with `$GRAFANA_ADMIN_USER` / `$GRAFANA_PASSWORD`)
+- Prometheus: http://127.0.0.1:9090 (authenticated via `$PROMETHEUS_USER` / `$PROMETHEUS_PASSWORD`)
+- Alertmanager: http://127.0.0.1:9093
+- Blackbox Exporter: http://127.0.0.1:9115

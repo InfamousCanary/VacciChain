@@ -6,3 +6,7 @@ datasources:
     url: http://prometheus:9090
     isDefault: true
     editable: false
+    basicAuth: true
+    basicAuthUser: ${PROMETHEUS_USER}
+    secureJsonData:
+      basicAuthPassword: ${PROMETHEUS_PASSWORD}

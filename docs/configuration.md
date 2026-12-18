@@ -682,6 +682,51 @@ The smoke test exits non-zero if the contract ID is not found on the expected ne
 
 ---
 
+## Monitoring (Grafana and Prometheus)
+
+Grafana and Prometheus are exposed only through a controlled network path (private subnet, VPN, bastion, or an authenticating reverse proxy). They must never be bound to a public interface and must never run with default credentials.
+
+### `GRAFANA_ADMIN_USER`
+- Required: yes
+- Format: non-empty string; must not be a default value (`admin`, `root`, `grafana`)
+- Description: Administrator username for the Grafana console. Deployment validation rejects the default `admin` username.
+- Example: `GRAFANA_ADMIN_USER=vaccichain-ops`
+
+### `GRAFANA_PASSWORD`
+- Required: yes
+- Format: non-empty string; minimum 16 characters; must not be a default value (`admin`, `password`, `changeme`, `grafana`)
+- Description: Administrator password for the Grafana console. Deployment validation rejects default or short passwords and refuses to start when the value is unset.
+- Example: `GRAFANA_PASSWORD=<long-random-secret>`
+
+### `PROMETHEUS_USER`
+- Required: yes
+- Format: non-empty string; must not be a default value (`admin`, `prometheus`)
+- Description: Username for the basic-auth / reverse-proxy authentication protecting the Prometheus UI and API.
+- Example: `PROMETHEUS_USER=vaccichain-ops`
+
+### `PROMETHEUS_PASSWORD`
+- Required: yes
+- Format: non-empty string; minimum 16 characters; must not be a default value (`admin`, `password`, `changeme`, `prometheus`)
+- Description: Password for the Prometheus UI and API. Deployment validation rejects default or short passwords.
+- Example: `PROMETHEUS_PASSWORD=<long-random-secret>`
+
+### `MONITORING_BIND_ADDRESS`
+- Required: yes in production
+- Format: IPv4/IPv6 address or CIDR-scoped interface address
+- Description: Address the Grafana and Prometheus listeners bind to. In production this must be a private address (RFC 1918 / ULA) or loopback reachable only through the controlled network path. Deployment validation rejects `0.0.0.0`, `::`, and any public address in production.
+- Example (private subnet): `MONITORING_BIND_ADDRESS=10.0.0.12`
+- Example (loopback behind reverse proxy): `MONITORING_BIND_ADDRESS=127.0.0.1`
+
+### Monitoring security constraints
+
+Deployment validation enforces the following and aborts the deployment when any check fails:
+
+1. **No default credentials** — `GRAFANA_ADMIN_USER`, `GRAFANA_PASSWORD`, `PROMETHEUS_USER`, and `PROMETHEUS_PASSWORD` must be set and must not match known default values. Empty or default values are rejected.
+2. **No public listener exposure** — `MONITORING_BIND_ADDRESS` must not be a wildcard (`0.0.0.0`, `::`) or a public address in production. Grafana and Prometheus ports must not be published on public interfaces.
+3. **Controlled network path only** — access is permitted only from the private network, VPN, bastion, or an authenticating reverse proxy. Direct internet access to Grafana or Prometheus is rejected.
+
+---
+
 ## Validation summary
 
 | Variable | Required | Validated by | Rule |
@@ -746,3 +791,8 @@ The smoke test exits non-zero if the contract ID is not found on the expected ne
 | `AUTOSCALING_SCALE_OUT_COOLDOWN_SECONDS` | no | runtime | positive integer, default 60 |
 | `AUTOSCALING_SCALE_IN_COOLDOWN_SECONDS` | no | runtime | positive integer, default 300 |
 | `SINGLE_WRITER_MODE` | no | runtime | boolean, default `true` |
+| `GRAFANA_ADMIN_USER` | yes | deploy validation | non-empty string; default usernames rejected |
+| `GRAFANA_PASSWORD` | yes | deploy validation | non-empty string, min 16 chars; default passwords rejected |
+| `PROMETHEUS_USER` | yes | deploy validation | non-empty string; default usernames rejected |
+| `PROMETHEUS_PASSWORD` | yes | deploy validation | non-empty string, min 16 chars; default passwords rejected |
+| `MONITORING_BIND_ADDRESS` | yes (production) | deploy validation | private or loopback address; wildcard/public bindings rejected |

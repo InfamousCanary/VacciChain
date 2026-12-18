@@ -1,6 +1,18 @@
 # VacciChain Uptime Monitoring
 # Uses Prometheus Blackbox Exporter for HTTP health checks + Alertmanager for notifications.
 # Run with: docker compose -f monitoring/docker-compose.monitoring.yml up
+#
+# SECURITY: All monitoring consoles bind to localhost by default and must be
+# reached through an authenticated, controlled network path (e.g. reverse proxy
+# or SSH tunnel). Override MONITORING_BIND_ADDRESS only on trusted networks.
+#
+# Required environment:
+#   GRAFANA_PASSWORD   - Grafana admin password (no default; must be set)
+# Optional environment:
+#   GRAFANA_ADMIN_USER - Grafana admin username (default: admin)
+#   MONITORING_BIND_ADDRESS - Bind address for all listeners (default: 127.0.0.1)
+#   PROMETHEUS_BASIC_AUTH_USERS - Prometheus web basic-auth users file content
+#   PROMETHEUS_WEB_CONFIG - Path to Prometheus web config (reverse proxy auth)
 
 services:
   blackbox:
@@ -8,7 +20,7 @@ services:
     volumes:
       - ./blackbox.yml:/etc/blackbox_exporter/config.yml:ro
     ports:
-      - "9115:9115"
+      - "${MONITORING_BIND_ADDRESS:-127.0.0.1}:9115:9115"
     restart: unless-stopped
 
   prometheus:
@@ -20,8 +32,11 @@ services:
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.retention.time=15d
+      - --web.config.file=/etc/prometheus/web.yml
+    environment:
+      - PROMETHEUS_BASIC_AUTH_USERS=${PROMETHEUS_BASIC_AUTH_USERS:?PROMETHEUS_BASIC_AUTH_USERS must be set}
     ports:
-      - "9090:9090"
+      - "${MONITORING_BIND_ADDRESS:-127.0.0.1}:9090:9090"
     restart: unless-stopped
 
   alertmanager:
@@ -29,19 +44,21 @@ services:
     volumes:
       - ./alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
     ports:
-      - "9093:9093"
+      - "${MONITORING_BIND_ADDRESS:-127.0.0.1}:9093:9093"
     restart: unless-stopped
 
   grafana:
     image: grafana/grafana:10.4.0
     environment:
-      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD:-admin}
+      - GF_SECURITY_ADMIN_USER=${GRAFANA_ADMIN_USER:-admin}
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD:?GRAFANA_PASSWORD must be set}
+      - GF_AUTH_ANONYMOUS_ENABLED=false
       - GF_USERS_ALLOW_SIGN_UP=false
     volumes:
       - grafana_data:/var/lib/grafana
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
     ports:
-      - "3001:3000"
+      - "${MONITORING_BIND_ADDRESS:-127.0.0.1}:3001:3000"
     depends_on:
       - prometheus
     restart: unless-stopped
