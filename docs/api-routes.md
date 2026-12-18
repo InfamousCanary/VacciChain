@@ -34,4 +34,6 @@ preserving method, body and query string, with `Deprecation: true` and a
 | GET | `/v1/onboarding/applications` | `/onboarding/applications` |
 | POST | `/v1/onboarding/applications/:id/review` | `/onboarding/applications/:id/review` |
 
+Who may call each route (roles, token claims, ownership rules) is in [api-authorization-matrix.md](api-authorization-matrix.md).
+
 `/health` and the Swagger UI are infrastructure routes: unversioned, never redirected.
