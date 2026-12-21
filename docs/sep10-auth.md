@@ -129,11 +129,39 @@ Brute-force protection ([`backend/src/middleware/bruteForce.js`](../backend/src/
 
 ---
 
+## SEP-10 Server Key Custody
+
+The SEP-10 signing key (`SEP10_SERVER_KEY`) is the keypair that signs every challenge transaction. It is the root of trust for the authentication flow: anyone holding it can mint challenges that wallets will sign, so its custody is treated as a production secret.
+
+Full procedures — including emergency rotation, compromise response, and the exercise log — live in the [Key Custody and Emergency Rotation Runbook](./key-custody-runbook.md). The summary below is the authoritative quick reference for this key.
+
+| Attribute | Value |
+|---|---|
+| **Owner** | Security Lead (accountable owner); day-to-day custody held by the on-call Platform Engineer |
+| **Storage location** | Secret manager entry `vaccichain/prod/sep10-server-key` (non-production: `vaccichain/staging/sep10-server-key`). Injected into the backend at deploy time as `SEP10_SERVER_KEY`. Never committed to the repository, never placed in `.env` files on shared hosts, never pasted into tickets or chat. |
+| **Rotation frequency** | Every 90 days, and immediately on any suspected exposure or when a custodian leaves the team. Rotation is a planned, non-emergency change with a 24-hour overlap window. |
+| **Compromise response** | Follow the "SEP-10 key compromise" path in the [runbook](./key-custody-runbook.md): revoke the key in the secret manager, generate a replacement, redeploy, invalidate outstanding challenges (flush the nonce store), and force re-authentication by rotating the JWT signing key. |
+| **Verification step** | After rotation, confirm `GET /v1/auth/sep10` returns a challenge whose server signature verifies against the **new** public key, and that a challenge signed by the retired key is rejected by `verifyChallenge`. Record the public key fingerprint (never the secret) in the rotation log. |
+
+### Role separation
+
+Key custody is deliberately split so that no single person or service can both authenticate a wallet and mint a session:
+
+- **SEP-10 server key** — owned by the Security Lead; used only by the backend to sign challenges. It cannot mint JWTs.
+- **JWT signing keys** — managed by the rotating key store (`jwtKeys.js`) and owned by the Platform team; used only to sign and verify session tokens. They cannot issue SEP-10 challenges.
+- **Issuer keys** — held by the issuing organisation's operations team; used only to sign vaccination records on-chain. They are never loaded by the API process.
+- **Admin keys** — held by individual administrators in their own wallets; used only to sign SEP-10 challenges as a client. They are never stored server-side.
+
+A custodian of one key must not hold another. Access grants in the secret manager are reviewed quarterly, and the review is recorded in the runbook's access log.
+
+---
+
 ## Relevant Source Files
 
 | File | Purpose |
 |---|---|
 | `backend/src/stellar/sep10.js` | `buildChallenge` and `verifyChallenge` — core SEP-10 logic |
+| `docs/key-custody-runbook.md` | Key custody, rotation, and emergency runbooks for all keys |
 | `backend/src/stellar/nonceStore.js` | Nonce store (Redis or in-memory) with TTL, atomic single-use enforcement, and fail-closed error handling |
 | `backend/src/routes/auth.js` | `POST /v1/auth/sep10` and `POST /v1/auth/verify` route handlers |
 | `backend/src/middleware/auth.js` | JWT validation middleware used on protected routes |

@@ -264,3 +264,85 @@ Boundary tests assert that zero and maximum-valid inputs succeed, and one-over-l
 | 2026-04-28 | 1.1 | — | Added soulbound enforcement matrix (§4.5, #75), privacy field classification (§4.6, #76), input/collection bounds (§4.7, #77), audit risk OR-10 (#73) |
 | 2026-04-28 | 1.1 | — | Added trusted-proxy rate limiting, log redaction, DB integrity checks, and date/timezone normalization (issues #55, #58, #63, #64) |
 | 2026-04-28 | 1.2 | — | Added revocation scope, duplicate detection, issuer lifecycle, and admin recovery/rotation threats (issues #79–#82) |
+
+---
+
+## 8. Threat Model Maintenance
+
+This document is a living artifact. It must stay current as routes, providers, contract methods, and deployment boundaries change. A stale threat model is treated as a security defect.
+
+### 8.1 Owners
+
+| Area | Owner | Responsibility |
+|---|---|---|
+| Overall document | Security lead | Approves changes, signs off reviews, tracks open risks (§5) |
+| Soroban contract (§4.1, §4.5, §4.7) | Contracts owner | Updates contract threats, enforcement matrix, and bounds when contract methods or storage change |
+| Backend API (§4.2) | Backend owner | Updates threats when routes, middleware, auth, logging, or rate limiting change |
+| Frontend (§4.3) | Frontend owner | Updates threats when wallet flows, token storage, or API calls change |
+| Python analytics (§4.4) | Analytics owner | Updates threats when analytics routes, auth, or data sources change |
+| Deployment / infrastructure (§3, §5) | DevOps owner | Updates trust boundaries, secret storage, proxy topology, and log sinks |
+| Privacy classification (§4.6) | Privacy reviewer | Reviews any change to on-chain or off-chain data fields |
+
+Each owner is responsible for flagging changes in their area that trigger a review (see §8.3). The security lead is the default owner for any area without a named owner.
+
+### 8.2 Review Cadence
+
+| Cadence | Activity | Output |
+|---|---|---|
+| **Per pull request** | Author completes the PR checklist (§8.4) and updates this document when a trigger applies | Updated threat model in the same PR, or a linked follow-up issue |
+| **Monthly** | Security lead reviews open risks (§5), owners, and review history; confirms no unrecorded changes | Review entry in §7; new or closed risks in §5 |
+| **Quarterly** | Full walkthrough of §3 trust boundaries, §4 STRIDE tables, and §4.6 privacy classification against the deployed system | Version bump and §7 entry |
+| **Before every release / mainnet launch** | Verify §6 checklist and confirm the model matches the release candidate (pinned revision, WASM hash) | Signed-off §6 checklist |
+| **After any security incident** | Post-incident review updates affected threats, mitigations, and residual risk | Incident-driven §7 entry and risk updates |
+
+### 8.3 Change Triggers
+
+A threat model review is **required** when any of the following changes are proposed. The trigger applies whether the change is in code, configuration, infrastructure, or dependencies.
+
+| Trigger | Examples | Sections to update |
+|---|---|---|
+| **New or changed route / endpoint** | New Express route, new FastAPI endpoint, changed auth middleware, new public vs. authenticated surface | §3 (boundary crossing), §4.2 / §4.4 (STRIDE rows), §4.7 (input bounds), §5 (new risks) |
+| **New or changed provider / dependency** | New Soroban RPC or Horizon provider, new identity/auth provider, new storage or queue, new npm/pip/cargo dependency with network or secret access | §2 (supply-chain actor), §3 (trust boundary), §4 (relevant table), §5 |
+| **New or changed contract method** | New public function, changed auth requirement, new storage key, new event, upgrade path change | §4.1, §4.5 (enforcement matrix + negative tests), §4.6 (field classification), §4.7 (bounds) |
+| **Deployment boundary change** | New service, new network segment, proxy/load-balancer topology change, multi-instance deployment, new region, changed `TRUSTED_PROXIES` | §3 (diagram and boundary notes), §4.2 (rate limiting, CORS), §5 (OR-13 and related) |
+| **Sensitive data flow change** | New field stored on-chain or off-chain, new PII/clinical field, new log field, new export or analytics feed, changed retention | §1 (assets), §4.6 (classification), §4.2 B-I1 (log redaction), §5 |
+| **Secret or key handling change** | New secret, changed storage (env → HSM), rotation procedure, new signer | §1 (assets), §2 (actors), §4 (spoofing/elevation rows), §5 (OR-4) |
+| **Auth or authorization change** | New role, changed JWT claims, new API key scope, changed SEP-10 flow | §4.2, §4.3, §4.4 (spoofing/elevation rows), §5 |
+| **Dependency or toolchain security advisory** | CVE affecting a runtime dependency, compromised package | §2, §5, §6 as applicable |
+
+If a change does not clearly match a trigger, the author should ask the security lead in the PR rather than assume no review is needed.
+
+### 8.4 Pull-Request Checklist
+
+Copy this checklist into the PR description (or confirm the PR template includes it) and complete it for every PR:
+
+- [ ] Does this PR add or change a **route/endpoint**? If yes, update §3 and the relevant §4 table, and document input bounds in §4.7.
+- [ ] Does this PR add or change a **provider or dependency** with network, secret, or data access? If yes, update §2, §3, and §4.
+- [ ] Does this PR add or change a **contract method**, storage key, event, or upgrade path? If yes, update §4.1, §4.5 (including negative tests), §4.6, and §4.7.
+- [ ] Does this PR change a **deployment boundary** (new service, proxy, network segment, multi-instance, region)? If yes, update §3 and §5.
+- [ ] Does this PR change a **sensitive data flow** (new on-chain/off-chain field, PII/clinical data, log field, export, retention)? If yes, update §1, §4.6, and confirm log redaction coverage (B-I1 / OR-14).
+- [ ] Does this PR change **secret/key handling or auth/authorization**? If yes, update §1, §2, §4, and §5.
+- [ ] If any box above is checked: this document (`docs/security/threat-model.md`) is updated **in this PR**, or a linked follow-up issue is filed with an owner and due date.
+- [ ] If no box is checked: confirm in the PR description that no trust boundary, sensitive data flow, route, provider, or contract method changed.
+- [ ] If the change affects a mainnet-blocking risk (§5 / §6), update the risk status and checklist item.
+
+### 8.5 How to Update This Document
+
+1. **Identify the trigger** from §8.3 and the sections it maps to.
+2. **Edit the affected sections** — keep the table formats intact; add new STRIDE rows with a unique ID (e.g., `B-T5`, `C-D4`) rather than renumbering existing rows.
+3. **Update §5 Open Risks** — add new risks with severity, owner, and pre-mainnet action; close or downgrade risks only with a note explaining why.
+4. **Update §6 Mainnet Launch Checklist** if a new blocking item is introduced.
+5. **Bump the version** in the header (minor for additions, major for structural or boundary changes) and update the **Date**.
+6. **Record the review** in §7 Review History with date, version, author, and a short note referencing the issue/PR.
+7. **Request review** from the owner of each affected area (§8.1); the security lead approves the change.
+
+### 8.6 Recording Reviews
+
+Every review — scheduled or trigger-driven — must produce a row in §7 Review History containing:
+
+- **Date** (UTC, `YYYY-MM-DD`)
+- **Version** after the review
+- **Author / reviewer** (name or team)
+- **Notes** — what changed and why, with issue or PR references
+
+Scheduled reviews with no changes still get a row noting "No changes — reviewed against deployed system" so the cadence is auditable. Incident-driven reviews must reference the incident and list any risk status changes.
