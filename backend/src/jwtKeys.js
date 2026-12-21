@@ -29,11 +29,19 @@ function overlapSeconds() {
 
 let current = null;
 let previous = [];
+// Kids that were revoked (compromise / emergency revocation). Revoked keys are
+// rejected immediately, regardless of the overlap window, and are never
+// re-admitted by a later env reload.
+const revokedKids = new Set();
 
 function loadFromEnv() {
   const secret = process.env.JWT_SECRET;
   if (!secret) throw new Error('JWT_SECRET is not configured');
-  current = { kid: process.env.JWT_KEY_ID || '1', secret };
+  const kid = process.env.JWT_KEY_ID || '1';
+  if (revokedKids.has(kid)) {
+    throw new Error(`JWT_KEY_ID "${kid}" has been revoked and cannot be used`);
+  }
+  current = { kid, secret };
   // Previous keys from env have no known rotation time: they are accepted
   // until removed from JWT_PREVIOUS_KEYS (operator-controlled cutoff).
   previous = (process.env.JWT_PREVIOUS_KEYS || '')
@@ -41,7 +49,8 @@ function loadFromEnv() {
     .map((s) => s.trim())
     .filter(Boolean)
     .slice(0, MAX_PREVIOUS_KEYS)
-    .map((s, i) => ({ kid: `prev-${i + 1}`, secret: s, retiredAt: null }));
+    .map((s, i) => ({ kid: `prev-${i + 1}`, secret: s, retiredAt: null }))
+    .filter((k) => !revokedKids.has(k.kid));
 }
 
 function ensureLoaded() {
@@ -58,8 +67,55 @@ function getSigningKey() {
 function getVerificationKeys(now = Date.now()) {
   ensureLoaded();
   const cutoffMs = overlapSeconds() * 1000;
-  const active = previous.filter((k) => k.retiredAt === null || now - k.retiredAt < cutoffMs);
-  return [{ ...current }, ...active.map((k) => ({ kid: k.kid, secret: k.secret }))];
+  const active = previous.filter(
+    (k) => !revokedKids.has(k.kid) && (k.retiredAt === null || now - k.retiredAt < cutoffMs),
+  );
+  const keys = [];
+  if (!revokedKids.has(current.kid)) keys.push({ ...current });
+  return [...keys, ...active.map((k) => ({ kid: k.kid, secret: k.secret }))];
+}
+
+/**
+ * True when a key id is no longer accepted for verification: either it was
+ * explicitly revoked or it is a previous key whose overlap window has elapsed.
+ */
+function isKeyInvalidated(kid, now = Date.now()) {
+  ensureLoaded();
+  if (revokedKids.has(kid)) return true;
+  if (current.kid === kid) return false;
+  const cutoffMs = overlapSeconds() * 1000;
+  const prev = previous.find((k) => k.kid === kid);
+  if (!prev) return true;
+  return prev.retiredAt !== null && now - prev.retiredAt >= cutoffMs;
+}
+
+/**
+ * Emergency revocation: immediately stop accepting a key (current or previous)
+ * for verification. If the current signing key is revoked, a replacement must
+ * be supplied (or rotated in) before new tokens can be signed.
+ */
+function revokeKey(kid, { replacementSecret, replacementKid } = {}) {
+  ensureLoaded();
+  if (!kid) throw new Error('kid is required');
+  revokedKids.add(kid);
+  previous = previous.filter((k) => k.kid !== kid);
+  if (current.kid === kid) {
+    current = null;
+    if (replacementSecret) {
+      if (replacementSecret.length < 32) {
+        throw new Error('replacement_secret must be at least 32 characters');
+      }
+      const newKid = replacementKid || `${kid}-revoked-${Date.now()}`;
+      if (revokedKids.has(newKid)) throw new Error(`kid "${newKid}" has been revoked`);
+      current = { kid: newKid, secret: replacementSecret };
+    }
+  }
+  return { revoked: kid, signingKeyAvailable: current !== null };
+}
+
+/** List of revoked key ids (never includes secret material). */
+function getRevokedKids() {
+  return [...revokedKids];
 }
 
 /**
@@ -72,7 +128,7 @@ function rotateKey({ newSecret, newKid } = {}) {
     throw new Error('new_secret must be at least 32 characters');
   }
   const kid = newKid || String(Number.parseInt(current.kid, 10) + 1 || Date.now());
-  if (kid === current.kid || previous.some((k) => k.kid === kid)) {
+  if (kid === current.kid || previous.some((k) => k.kid === kid) || revokedKids.has(kid)) {
     throw new Error(`kid "${kid}" is already in use`);
   }
   previous = [{ ...current, retiredAt: Date.now() }, ...previous].slice(0, MAX_PREVIOUS_KEYS);
@@ -108,6 +164,9 @@ module.exports = {
   MAX_PREVIOUS_KEYS,
   getSigningKey,
   getVerificationKeys,
+  isKeyInvalidated,
+  revokeKey,
+  getRevokedKids,
   rotateKey,
   reloadFromEnv,
   signOptions,

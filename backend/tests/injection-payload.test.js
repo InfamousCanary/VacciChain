@@ -122,12 +122,9 @@ describe('Injection Payload Security Tests', () => {
               date_administered: '2025-01-01',
             });
 
-          // Sanitization should strip command sequences
-          expect([200, 400]).toContain(res.status);
-          if (res.status === 200) {
-            // If accepted, verify command sequences are removed
-            expect(res.body.vaccine_name || '').not.toMatch(/[;&|`$\(\)]/);
-          }
+          // Command sequences must be rejected by validation, not silently stripped
+          expect(res.status).toBe(400);
+          expect(res.body.error).toBeDefined();
         });
       });
     });
@@ -145,11 +142,8 @@ describe('Injection Payload Security Tests', () => {
               country: 'US',
             });
 
-          expect([200, 400]).toContain(res.status);
-          if (res.status === 200) {
-            // Verify dangerous characters are stripped
-            expect((res.body.name || '') + (res.body.applicant_name || '')).not.toMatch(/[;&|`$]/);
-          }
+          expect(res.status).toBe(400);
+          expect(res.body.error).toBeDefined();
         });
       });
     });
@@ -181,9 +175,9 @@ describe('Injection Payload Security Tests', () => {
               date_administered: '2025-01-01',
             });
 
-          expect([200, 400]).toContain(res.status);
-          // Should not execute template
-          expect(res.body.vaccine_name || '').not.toBe('49');
+          // Template payloads must be rejected by validation, not silently mutated
+          expect(res.status).toBe(400);
+          expect(res.body.error).toBeDefined();
         });
       });
     });
@@ -206,7 +200,7 @@ describe('Injection Payload Security Tests', () => {
 
     describe('POST /v1/vaccination/issue - vaccine_name', () => {
       xssPayloads.forEach((payload) => {
-        it(`should sanitize XSS: ${payload}`, async () => {
+        it(`should reject markup payload: ${payload}`, async () => {
           const res = await request(app)
             .post('/v1/vaccination/issue')
             .set('Authorization', `Bearer ${issuerToken}`)
@@ -216,17 +210,16 @@ describe('Injection Payload Security Tests', () => {
               date_administered: '2025-01-01',
             });
 
-          expect([200, 400]).toContain(res.status);
-          // Verify script tags and event handlers are removed
-          const result = res.body.vaccine_name || '';
-          expect(result).not.toMatch(/<script|onerror|onload|javascript:/i);
+          // Markup payloads must be rejected by validation, not silently mutated
+          expect(res.status).toBe(400);
+          expect(res.body.error).toBeDefined();
         });
       });
     });
 
     describe('POST /v1/onboarding/apply - name field', () => {
       xssPayloads.forEach((payload) => {
-        it(`should sanitize XSS: ${payload}`, async () => {
+        it(`should reject markup payload: ${payload}`, async () => {
           const res = await request(app)
             .post('/v1/onboarding/apply')
             .set('Authorization', `Bearer ${patientToken}`)
@@ -237,11 +230,97 @@ describe('Injection Payload Security Tests', () => {
               country: 'US',
             });
 
-          expect([200, 400]).toContain(res.status);
-          const result = (res.body.name || '') + (res.body.applicant_name || '');
-          expect(result).not.toMatch(/<script|onerror|onload|javascript:/i);
+          expect(res.status).toBe(400);
+          expect(res.body.error).toBeDefined();
         });
       });
+    });
+  });
+
+  describe('Output Encoding at Rendering Boundary', () => {
+    const markupPayload = '<script>alert("xss")</script>';
+
+    it('should encode markup in JSON responses rather than storing it raw', async () => {
+      const res = await request(app)
+        .post('/v1/vaccination/issue')
+        .set('Authorization', `Bearer ${issuerToken}`)
+        .send({
+          patient_address: validWallet,
+          vaccine_name: markupPayload,
+          date_administered: '2025-01-01',
+        });
+
+      // Either rejected at validation or returned with markup encoded
+      expect([200, 400]).toContain(res.status);
+      if (res.status === 200) {
+        const result = res.body.vaccine_name || '';
+        expect(result).not.toMatch(/<script/i);
+        expect(result).toMatch(/&lt;script/i);
+      }
+    });
+
+    it('should encode markup in error messages', async () => {
+      const res = await request(app)
+        .post('/v1/onboarding/apply')
+        .set('Authorization', `Bearer ${patientToken}`)
+        .send({
+          wallet: validWallet,
+          name: markupPayload,
+          license_number: 'LIC123',
+          country: 'US',
+        });
+
+      expect(res.status).toBe(400);
+      const serialized = JSON.stringify(res.body);
+      expect(serialized).not.toMatch(/<script/i);
+    });
+  });
+
+  describe('Legitimate Unicode and Names Are Not Corrupted', () => {
+    const legitimateNames = [
+      'José García',
+      'Müller',
+      'O\'Brien',
+      'Nguyễn Văn An',
+      'محمد علي',
+      '李小龙',
+      'Zoë Ångström',
+      'Jean-Luc Picard',
+      'Ana María de la Cruz',
+      'Søren Kierkegaard',
+    ];
+
+    legitimateNames.forEach((name) => {
+      it(`should accept legitimate name without corruption: ${name}`, async () => {
+        const res = await request(app)
+          .post('/v1/onboarding/apply')
+          .set('Authorization', `Bearer ${patientToken}`)
+          .send({
+            wallet: validWallet,
+            name,
+            license_number: 'LIC123',
+            country: 'US',
+          });
+
+        expect([200, 201]).toContain(res.status);
+        const result = res.body.name || res.body.applicant_name || '';
+        expect(result).toBe(name);
+      });
+    });
+
+    it('should accept legitimate Unicode vaccine name without corruption', async () => {
+      const vaccineName = 'COVID-19 (Pfizer–BioNTech)';
+      const res = await request(app)
+        .post('/v1/vaccination/issue')
+        .set('Authorization', `Bearer ${issuerToken}`)
+        .send({
+          patient_address: validWallet,
+          vaccine_name: vaccineName,
+          date_administered: '2025-01-01',
+        });
+
+      expect([200, 201]).toContain(res.status);
+      expect(res.body.vaccine_name).toBe(vaccineName);
     });
   });
 
@@ -272,6 +351,26 @@ describe('Injection Payload Security Tests', () => {
             .set('Authorization', `Bearer ${issuerToken}`);
 
           expect([400, 403, 404]).toContain(res.status);
+        });
+      });
+    });
+
+    describe('POST /v1/onboarding/apply - encoded payloads in name', () => {
+      encodingBypassPayloads.forEach((payload) => {
+        it(`should reject encoded injection in name: ${payload}`, async () => {
+          const res = await request(app)
+            .post('/v1/onboarding/apply')
+            .set('Authorization', `Bearer ${patientToken}`)
+            .send({
+              wallet: validWallet,
+              name: payload,
+              license_number: 'LIC123',
+              country: 'US',
+            });
+
+          // Encoded payloads must be rejected by validation, not silently mutated
+          expect(res.status).toBe(400);
+          expect(res.body.error).toBeDefined();
         });
       });
     });
@@ -343,10 +442,9 @@ describe('Injection Payload Security Tests', () => {
               country: 'US',
             });
 
-          expect([200, 400]).toContain(res.status);
-          // Control chars should be stripped
-          const result = (res.body.name || '') + (res.body.applicant_name || '');
-          expect(result).not.toMatch(/[\x00-\x08\x0b\x0c\x0e-\x1f]/);
+          // Control characters must be rejected by validation, not silently stripped
+          expect(res.status).toBe(400);
+          expect(res.body.error).toBeDefined();
         });
       });
     });
@@ -372,8 +470,9 @@ describe('Injection Payload Security Tests', () => {
               date_administered: '2025-01-01',
             });
 
-          // Should throw or reject
-          expect([400, 500]).toContain(res.status);
+          // Should reject cleanly with a validation error
+          expect(res.status).toBe(400);
+          expect(res.body.error).toBeDefined();
         });
       });
     });

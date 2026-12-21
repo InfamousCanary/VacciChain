@@ -119,6 +119,58 @@ Once all old tokens have expired, remove the old secret from `JWT_PREVIOUS_KEYS`
 - **Emergency rotation**: If a secret is compromised, rotate immediately. All tokens signed with the compromised key will be invalidated as soon as it is removed from `JWT_PREVIOUS_KEYS`.
 - **Key IDs**: Increment `JWT_KEY_ID` on each rotation to make audit logs easier to trace.
 
+## Emergency Revocation (Compromised Key)
+
+Use this procedure when a signing secret is suspected or confirmed compromised. It is the same procedure for every environment; the table below lists what must be revoked in each.
+
+| Environment | Where the secret lives | Revocation action |
+| --- | --- | --- |
+| Local / dev | `.env` (gitignored) | Replace `JWT_SECRET`, clear `JWT_PREVIOUS_KEYS`, restart backend |
+| CI / test | CI secret store | Replace the secret, re-run the pipeline; no long-lived tokens exist |
+| Staging | Secrets manager + deployment env | Rotate via API, then update secrets manager and restart |
+| Production | Secrets manager + deployment env | Rotate via API, then update secrets manager and restart |
+
+Immediate steps, in order:
+
+1. **Rotate to a new secret** with a new `kid` (Option A above). Do **not** carry the compromised secret into `JWT_PREVIOUS_KEYS`.
+2. **Drop the compromised key from verification** immediately. Either set `JWT_PREVIOUS_KEYS` to an empty value and reload/restart, or wait out `JWT_ROTATION_OVERLAP_SECONDS` only if you accept that window. For a confirmed compromise, prefer the reload/restart so the old key stops verifying at once.
+3. **Invalidate outstanding sessions.** Tokens signed with the compromised key are rejected as soon as the key is no longer accepted; users re-authenticate via SEP-10. If the compromise may have exposed wallet keys or admin credentials, revoke those credentials too (see the compromise runbook).
+4. **Check for abuse** in the audit logs for the period the key was exposed: look for unexpected `kid` values, admin actions, or issuer access to other wallets.
+5. **Record the incident**: who rotated, when, which `kid` was retired, and which environments were affected.
+
+## Verifying Old-Key Invalidation
+
+After any rotation (scheduled or emergency), confirm the old key no longer verifies:
+
+1. **Before rotation**, capture a token signed with the old key (or note its `kid` from the JWT header).
+2. **After rotation**, call an authenticated endpoint with that token:
+   ```bash
+   curl -i https://api.example.com/v1/auth/me \
+     -H "Authorization: Bearer <old-token>"
+   ```
+   - During the overlap window the request succeeds (expected for scheduled rotation).
+   - After the overlap window, or immediately after an emergency revocation, the response must be `401`.
+3. **Confirm the new key works** by signing in again and calling the same endpoint with the new token; it must return `200` and carry the new `kid`.
+4. **Confirm no secret leaked**: grep logs and build artifacts for the old and new secret values. Neither must appear:
+   ```bash
+   # Replace with the actual secret values from your secrets manager
+   grep -R "<old-secret>" logs/ build/ dist/ 2>/dev/null
+   grep -R "<new-secret>" logs/ build/ dist/ 2>/dev/null
+   ```
+   Both commands must produce no output. Secrets must never be logged, echoed in error messages, or written to artifacts.
+
+## Rotation Drill
+
+Run this drill at least quarterly (and after any change to `backend/src/jwtKeys.js`) in staging:
+
+1. Generate a throwaway secret with `openssl rand -hex 32` and rotate via `POST /v1/admin/jwt/rotate` with a new `kid`.
+2. Verify a token signed with the previous key still works during the overlap window.
+3. Set `JWT_ROTATION_OVERLAP_SECONDS` to a short value (or remove the old key from `JWT_PREVIOUS_KEYS` and reload) and confirm the old token is rejected with `401`.
+4. Confirm a freshly issued token works and carries the new `kid`.
+5. Run the log/artifact grep above and confirm no secret appears.
+6. Record the drill result (date, operator, `kid` values, outcome) in the secrets management system.
+=======
+
 ## Key Holders
 
 Document key holders in your access-controlled secrets management system (e.g. AWS Secrets Manager, HashiCorp Vault). At minimum, record:

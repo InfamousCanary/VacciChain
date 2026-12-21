@@ -1,32 +1,38 @@
 'use strict';
 
 /**
- * Input sanitization middleware.
+ * Input validation middleware.
  *
  * Applied at the API boundary (before route handlers) to all string fields
  * in req.body, req.query, and req.params.
  *
  * Rules:
- *  1. Strip HTML/script tags (prevent XSS if values are ever rendered)
- *  2. Reject null bytes and ASCII control characters (prevent injection)
- *  3. Trim leading/trailing whitespace
+ *  1. Reject null bytes and disallowed ASCII control characters
+ *  2. Preserve legitimate Unicode, names, and markup characters verbatim
+ *
+ * This layer VALIDATES only — it never mutates valid data. Output encoding
+ * (HTML escaping, etc.) is the responsibility of the rendering boundary,
+ * not of storage or API input handling.
  *
  * This runs AFTER Zod schema validation so the shape is already known.
  * It is a defence-in-depth layer — the contract also enforces length limits.
  */
 
-// Matches any HTML/XML tag: <script>, </div>, <!-- comment -->, etc.
-const HTML_TAG_RE = /<[^>]*>/g;
-
 // Matches null bytes and ASCII control characters (0x00–0x1F) except
 // tab (0x09), newline (0x0A), and carriage return (0x0D) which are
 // legitimate in some text fields.
-const CONTROL_CHAR_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g;
+const CONTROL_CHAR_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/;
+
+// Wallet addresses / identifiers: ASCII alphanumerics plus common separators.
+const WALLET_RE = /^[A-Za-z0-9:_-]+$/;
+
+// Audit identifiers: ASCII alphanumerics plus common separators.
+const AUDIT_ID_RE = /^[A-Za-z0-9:._-]+$/;
 
 /**
- * Sanitize a single string value.
- * Returns the cleaned string, or throws if the value contains null bytes
- * or control characters that cannot be safely stripped.
+ * Validate a single string value without mutating it.
+ * Returns the original string unchanged, or throws if the value contains
+ * null bytes or disallowed control characters.
  *
  * @param {string} value
  * @returns {string}
@@ -39,18 +45,60 @@ function sanitizeString(value) {
     throw new SanitizationError('Input contains null bytes');
   }
 
-  // Strip control characters
-  let cleaned = value.replace(CONTROL_CHAR_RE, '');
+  // Reject disallowed control characters
+  if (CONTROL_CHAR_RE.test(value)) {
+    throw new SanitizationError('Input contains disallowed control characters');
+  }
 
-  // Strip HTML/script tags
-  cleaned = cleaned.replace(HTML_TAG_RE, '');
-
-  // Trim whitespace
-  return cleaned.trim();
+  return value;
 }
 
 /**
- * Recursively sanitize all string values in an object or array.
+ * Validate a free-text value (names, notes, vaccination records, etc.).
+ * Preserves Unicode, whitespace, and markup characters verbatim.
+ *
+ * @param {string} value
+ * @returns {string}
+ */
+function validateText(value) {
+  return sanitizeString(value);
+}
+
+/**
+ * Validate a wallet address / identifier.
+ * Rejects values containing characters outside the allowed set.
+ *
+ * @param {string} value
+ * @returns {string}
+ */
+function validateWallet(value) {
+  const checked = sanitizeString(value);
+  if (typeof checked !== 'string') return checked;
+  if (!WALLET_RE.test(checked)) {
+    throw new SanitizationError('Invalid wallet identifier');
+  }
+  return checked;
+}
+
+/**
+ * Validate an audit identifier / field value.
+ * Rejects values containing characters outside the allowed set.
+ *
+ * @param {string} value
+ * @returns {string}
+ */
+function validateAudit(value) {
+  const checked = sanitizeString(value);
+  if (typeof checked !== 'string') return checked;
+  if (!AUDIT_ID_RE.test(checked)) {
+    throw new SanitizationError('Invalid audit identifier');
+  }
+  return checked;
+}
+
+/**
+ * Recursively validate all string values in an object or array.
+ * Returns a new structure with the same values (no mutation of valid data).
  *
  * @param {unknown} input
  * @returns {unknown}
@@ -99,4 +147,12 @@ function sanitizeInputs(req, res, next) {
   }
 }
 
-module.exports = { sanitizeInputs, sanitizeString, sanitizeDeep };
+module.exports = {
+  sanitizeInputs,
+  sanitizeString,
+  sanitizeDeep,
+  validateText,
+  validateWallet,
+  validateAudit,
+  SanitizationError,
+};

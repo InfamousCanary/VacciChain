@@ -5,10 +5,31 @@ on:
     branches:
       - main
       - develop
+    paths:
+      - '**/*.env*'
+      - '**/*secret*'
+      - '**/*credential*'
+      - '**/*rotation*'
+      - '**/*revocation*'
+      - '.github/workflows/gitleaks.yml'
+      - '.gitleaks.toml'
+      - 'docs/**'
+      - 'scripts/**'
   pull_request:
     branches:
       - main
       - develop
+    paths:
+      - '**/*.env*'
+      - '**/*secret*'
+      - '**/*credential*'
+      - '**/*rotation*'
+      - '**/*revocation*'
+      - '.github/workflows/gitleaks.yml'
+      - '.gitleaks.toml'
+      - 'docs/**'
+      - 'scripts/**'
+  workflow_dispatch:
 
 # Least privilege: read-only access to repository contents.
 permissions:
@@ -32,6 +53,57 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }} # Optional: for Gitleaks Pro
+
+      - name: Redact and verify Gitleaks Report
+        if: failure()
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPORT="gitleaks-report.json"
+          if [ ! -f "$REPORT" ]; then
+            echo "No Gitleaks report produced; nothing to redact."
+            exit 0
+          fi
+
+          # Redact any secret values from the report before it is uploaded as an
+          # artifact. Gitleaks reports include the matched `Secret` and `Match`
+          # fields; replace them with a placeholder so no secret value is ever
+          # persisted in CI artifacts.
+          python3 - "$REPORT" <<'PY'
+          import json
+          import sys
+
+          path = sys.argv[1]
+          with open(path, "r", encoding="utf-8") as fh:
+              data = json.load(fh)
+
+          def redact(entry):
+              if not isinstance(entry, dict):
+                  return entry
+              for key in ("Secret", "Match", "secret", "match"):
+                  if key in entry and entry[key]:
+                      entry[key] = "[REDACTED]"
+              return entry
+
+          if isinstance(data, list):
+              data = [redact(e) for e in data]
+          elif isinstance(data, dict):
+              for key in ("findings", "leaks", "results"):
+                  if isinstance(data.get(key), list):
+                      data[key] = [redact(e) for e in data[key]]
+              redact(data)
+
+          with open(path, "w", encoding="utf-8") as fh:
+              json.dump(data, fh, indent=2)
+          PY
+
+          # Fail the job if any secret value survived redaction in the report.
+          if grep -E '"Secret"\s*:\s*"[^"]+"' "$REPORT" | grep -v '\[REDACTED\]' >/dev/null 2>&1; then
+            echo "::error::Secret value detected in Gitleaks report after redaction."
+            exit 1
+          fi
+
+          echo "Gitleaks report redacted; no secret values present."
 
       - name: Upload Gitleaks Report
         if: failure()

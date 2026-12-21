@@ -82,6 +82,38 @@ variable "environment" {
 
 variable "aws_region"      { type = string; default = "us-east-1" }
 
+# Secret rotation and emergency revocation (Backlog 196).
+# Secrets are never embedded in Terraform state or outputs: only ARNs are
+# referenced, and rotation/revocation is driven through the secrets module
+# (AWS Secrets Manager rotation + version staging) rather than inline values.
+variable "secret_rotation_days" {
+  description = "Automatic rotation interval (days) for application secrets in production."
+  type        = number
+  default     = 30
+
+  validation {
+    condition     = var.secret_rotation_days >= 1 && var.secret_rotation_days <= 90
+    error_message = "secret_rotation_days must be between 1 and 90 days."
+  }
+}
+
+variable "secret_revocation_stage" {
+  description = "Secrets Manager staging label applied to the previous version during emergency revocation."
+  type        = string
+  default     = "AWSPREVIOUS"
+
+  validation {
+    condition     = contains(["AWSPREVIOUS", "AWSCURRENT"], var.secret_revocation_stage)
+    error_message = "secret_revocation_stage must be AWSPREVIOUS or AWSCURRENT."
+  }
+}
+
+variable "emergency_revocation_enabled" {
+  description = "When true, the secrets module immediately invalidates the previous secret version (emergency revocation drill)."
+  type        = bool
+  default     = false
+}
+
 # Persistence strategy for the event index (Backlog 052).
 # Production uses a multi-writer PostgreSQL backend (RDS) instead of the
 # single-writer SQLite index, so that concurrent backend tasks can write
@@ -147,6 +179,13 @@ module "vpc" {
 module "secrets" {
   source = "../../modules/secrets"
   name   = "vaccichain-${local.env}"
+
+  # Rotation and emergency revocation wiring (Backlog 196). Only ARNs flow
+  # into the ECS task definitions; secret values stay in Secrets Manager.
+  rotation_interval_days       = var.secret_rotation_days
+  revocation_stage             = var.secret_revocation_stage
+  emergency_revocation_enabled = var.emergency_revocation_enabled
+  kms_key_id                   = "alias/vaccichain-${local.env}-secrets"
 }
 
 # Multi-writer event index database with automated backups and Multi-AZ failover.
@@ -180,10 +219,14 @@ module "ecs" {
 
   # Persistence and proxy configuration passed to the backend tasks.
   backend_environment = local.backend_environment
+  # Rotated secret ARNs are resolved at task start, so rotation/revocation
+  # takes effect on the next deployment without downtime (rolling update).
   backend_secret_arns = merge(
     module.secrets.secret_arns,
     { EVENT_INDEX_DATABASE_URL = module.event_index_db.connection_secret_arn }
   )
+  # Force a rolling deployment when secret versions are rotated or revoked.
+  backend_secret_version = module.secrets.secret_version_id
 
   # TLS termination on the public ALB.
   certificate_arn     = aws_acm_certificate_validation.app.certificate_arn
@@ -230,3 +273,13 @@ output "event_index_endpoint" {
 }
 
 output "trust_proxy_hops" { value = var.trust_proxy_hops }
+
+# Only ARNs and rotation metadata are exported; no secret values.
+output "secret_arns" {
+  value     = module.secrets.secret_arns
+  sensitive = true
+}
+
+output "secret_rotation_days" { value = var.secret_rotation_days }
+
+output "emergency_revocation_enabled" { value = var.emergency_revocation_enabled }

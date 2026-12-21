@@ -35,6 +35,24 @@ description = "Generic API Key"
 regex = '''(?i)(api[_-]?key|apikey)["\s:=]+[A-Za-z0-9_\-]{20,}'''
 tags = ["api", "key"]
 
+[[rules]]
+id = "sep10-signing-secret"
+description = "SEP-10 signing key or server secret"
+regex = '''(?i)(sep[_-]?10[_-]?(secret|signing[_-]?key|server[_-]?secret))["\s:=]+[A-Za-z0-9+/=]{32,}'''
+tags = ["sep10", "stellar", "secret"]
+
+[[rules]]
+id = "stellar-admin-secret"
+description = "Stellar admin or issuer account secret"
+regex = '''(?i)(stellar[_-]?(admin|issuer)[_-]?(secret|key|seed))["\s:=]+[A-Za-z0-9+/=]{32,}'''
+tags = ["stellar", "admin", "issuer", "secret"]
+
+[[rules]]
+id = "cloud-credential"
+description = "Cloud provider credential (AWS/GCP/Azure style)"
+regex = '''(?i)(aws[_-]?secret[_-]?access[_-]?key|gcp[_-]?service[_-]?account[_-]?key|azure[_-]?client[_-]?secret)["\s:=]+[A-Za-z0-9+/=_\-]{20,}'''
+tags = ["cloud", "secret"]
+
 # Allowlist for false positives
 [allowlist]
 description = "Allowlist for known false positives"
@@ -46,17 +64,24 @@ paths = [
   '''.*\.test\.js$''',
   '''.*\.spec\.js$''',
   '''__mocks__/.*''',
+  # Rotation drill artifacts must never be allowlisted by path: they are
+  # generated with real-shaped values and must be scanned so that any
+  # leaked live secret is caught. Only the documented placeholder
+  # patterns below are exempt.
 ]
 
-# Allowlist specific patterns that are not real secrets
+# Allowlist specific patterns that are not real secrets.
+# These are anchored so they only match clearly documented placeholders
+# and cannot mask a real credential that happens to contain a stopword.
 regexes = [
-  '''EXAMPLE_.*''',
-  '''TEST_.*''',
-  '''DEMO_.*''',
-  '''your-.*-here''',
-  '''replace-with-.*''',
-  '''<.*>''',
-  '''SXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX''',
+  '''^EXAMPLE_[A-Z0-9_]+$''',
+  '''^TEST_[A-Z0-9_]+$''',
+  '''^DEMO_[A-Z0-9_]+$''',
+  '''^your-[a-z0-9-]+-here$''',
+  '''^replace-with-[a-z0-9-]+$''',
+  '''^<[A-Za-z0-9_\- ]+>$''',
+  '''^SX{55}$''',
+  '''^ROTATION_DRILL_PLACEHOLDER_[A-Z0-9_]+$''',
 ]
 
 # Stop words that indicate example/placeholder values

@@ -59,4 +59,113 @@ describe('Input sanitization', () => {
       expect(output).toEqual(input);
     });
   });
+
+  describe('Unicode and legitimate names without corruption', () => {
+    it('preserves accented and non-Latin names', () => {
+      const names = [
+        'José García',
+        'François Müller',
+        'Nguyễn Thị Hương',
+        '山田太郎',
+        'محمد عبد الله',
+        'Ольга Иванова',
+        'Zoë Ångström',
+      ];
+      for (const name of names) {
+        expect(sanitizeString(name)).toBe(name);
+      }
+    });
+
+    it('preserves emoji and supplementary-plane characters', () => {
+      expect(sanitizeString('Vaccine 💉 dose 1')).toBe('Vaccine 💉 dose 1');
+      expect(sanitizeString('Family 👨‍👩‍👧‍👦 record')).toBe('Family 👨‍👩‍👧‍👦 record');
+    });
+
+    it('preserves legitimate names containing apostrophes, hyphens, and periods', () => {
+      const names = ["O'Brien", 'Jean-Luc Picard', 'Dr. A. Smith', 'St. John'];
+      for (const name of names) {
+        expect(sanitizeString(name)).toBe(name);
+      }
+    });
+
+    it('preserves legitimate names that contain angle-bracket-like text only when not markup', () => {
+      // Plain comparison operators in free text are not markup and must not be silently dropped.
+      expect(sanitizeString('Dose < 5 mg')).toBe('Dose < 5 mg');
+      expect(sanitizeString('Age > 65')).toBe('Age > 65');
+    });
+  });
+
+  describe('Control characters are rejected, not silently mutated', () => {
+    it('rejects strings containing disallowed control characters', () => {
+      expect(() => sanitizeString('hello\x01\x02world')).toThrow();
+      expect(() => sanitizeString('foo\x7Fbar')).toThrow();
+      expect(() => sanitizeString('bad\x1Bescape')).toThrow();
+    });
+
+    it('rejects null bytes', () => {
+      expect(() => sanitizeString('hello\x00world')).toThrow('null bytes');
+    });
+
+    it('rejects control characters inside nested structures', () => {
+      const input = { address: { city: 'NYC\x01' } };
+      expect(() => sanitizeDeep(input)).toThrow();
+    });
+  });
+
+  describe('Markup payloads are rejected rather than silently stripped', () => {
+    it('rejects script and tag payloads', () => {
+      expect(() => sanitizeString('<script>alert("xss")</script>hello')).toThrow();
+      expect(() => sanitizeString('foo<div>bar</div>baz')).toThrow();
+      expect(() => sanitizeString('<img src=x onerror=alert(1)>')).toThrow();
+    });
+
+    it('rejects markup payloads in nested structures', () => {
+      const input = { name: '<b>John</b>' };
+      expect(() => sanitizeDeep(input)).toThrow();
+    });
+  });
+
+  describe('Data-type and context separation', () => {
+    it('preserves valid vaccination record data without mutation', () => {
+      const record = {
+        vaccineName: 'COVID-19 (Pfizer-BioNTech)',
+        lotNumber: 'EW0150',
+        doseNumber: 2,
+        administeredAt: '2024-03-15T10:30:00.000Z',
+        notes: 'Patient reported mild soreness; no < 38°C fever.',
+      };
+      const output = sanitizeDeep(record);
+      expect(output).toEqual(record);
+    });
+
+    it('preserves valid wallet data without mutation', () => {
+      const wallet = {
+        walletId: 'wal_1234567890',
+        currency: 'USD',
+        balance: 1250.5,
+        ownerName: 'Nguyễn Thị Hương',
+        metadata: { label: 'Primary — savings', active: true },
+      };
+      const output = sanitizeDeep(wallet);
+      expect(output).toEqual(wallet);
+    });
+
+    it('preserves valid audit log data without mutation', () => {
+      const entry = {
+        action: 'VACCINATION_RECORD_CREATED',
+        actorId: 'user_42',
+        timestamp: '2024-03-15T10:30:00.000Z',
+        details: { ip: '192.168.1.10', userAgent: 'Mozilla/5.0 (X11; Linux x86_64)' },
+      };
+      const output = sanitizeDeep(entry);
+      expect(output).toEqual(entry);
+    });
+
+    it('does not mutate the original input object', () => {
+      const input = { name: 'José García', count: 3 };
+      const snapshot = JSON.parse(JSON.stringify(input));
+      sanitizeDeep(input);
+      expect(input).toEqual(snapshot);
+    });
+  });
 });
