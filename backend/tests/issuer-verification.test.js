@@ -1,4 +1,9 @@
-const { isAuthorizedIssuer, invalidateCache } = require('../src/stellar/issuerCache');
+const {
+  isAuthorizedIssuer,
+  invalidateCache,
+  invalidateAllIssuers,
+  invalidateOnLifecycleChange
+} = require('../src/stellar/issuerCache');
 const issuerMiddleware = require('../src/middleware/issuer');
 const { simulateContract } = require('../src/stellar/soroban');
 const config = require('../src/config');
@@ -258,6 +263,177 @@ describe('Issuer Verification & Caching', () => {
         await issuerMiddleware(req, res, next);
         expect(res.status).toHaveBeenCalledWith(403);
         expect(next).not.toHaveBeenCalled();
+      }
+    });
+  });
+
+  describe('cache invalidation helpers', () => {
+    it('invalidateAllIssuers clears every cached issuer entry', async () => {
+      const otherWallet = StellarSdk.Keypair.random().publicKey();
+      simulateContract.mockResolvedValue(StellarSdk.xdr.ScVal.scvBool(true));
+
+      expect(await isAuthorizedIssuer(gAddress)).toBe(true);
+      expect(await isAuthorizedIssuer(otherWallet)).toBe(true);
+      expect(simulateContract).toHaveBeenCalledTimes(2);
+
+      invalidateAllIssuers();
+
+      expect(await isAuthorizedIssuer(gAddress)).toBe(true);
+      expect(await isAuthorizedIssuer(otherWallet)).toBe(true);
+      expect(simulateContract).toHaveBeenCalledTimes(4);
+    });
+
+    it('invalidateOnLifecycleChange clears the affected issuer immediately', async () => {
+      simulateContract.mockResolvedValue(StellarSdk.xdr.ScVal.scvBool(true));
+      expect(await isAuthorizedIssuer(gAddress)).toBe(true);
+      expect(simulateContract).toHaveBeenCalledTimes(1);
+
+      simulateContract.mockResolvedValue(StellarSdk.xdr.ScVal.scvBool(false));
+      invalidateOnLifecycleChange(gAddress);
+
+      expect(await isAuthorizedIssuer(gAddress)).toBe(false);
+      expect(simulateContract).toHaveBeenCalledTimes(2);
+    });
+
+    it('invalidateOnLifecycleChange does not clear unrelated issuers', async () => {
+      const otherWallet = StellarSdk.Keypair.random().publicKey();
+      simulateContract.mockResolvedValue(StellarSdk.xdr.ScVal.scvBool(true));
+
+      expect(await isAuthorizedIssuer(gAddress)).toBe(true);
+      expect(await isAuthorizedIssuer(otherWallet)).toBe(true);
+      expect(simulateContract).toHaveBeenCalledTimes(2);
+
+      invalidateOnLifecycleChange(gAddress);
+
+      expect(await isAuthorizedIssuer(otherWallet)).toBe(true);
+      expect(simulateContract).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe('RPC failure handling (fail-closed)', () => {
+    it('propagates RPC errors and does not cache a failed lookup', async () => {
+      simulateContract.mockRejectedValueOnce(new Error('RPC unavailable'));
+
+      await expect(isAuthorizedIssuer(gAddress)).rejects.toThrow('RPC unavailable');
+      expect(simulateContract).toHaveBeenCalledTimes(1);
+
+      // A subsequent call must retry the RPC rather than serve a cached value.
+      simulateContract.mockResolvedValueOnce(StellarSdk.xdr.ScVal.scvBool(true));
+      expect(await isAuthorizedIssuer(gAddress)).toBe(true);
+      expect(simulateContract).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not treat an unauthorized issuer as authorized when RPC fails', async () => {
+      simulateContract.mockRejectedValueOnce(new Error('RPC timeout'));
+
+      await expect(isAuthorizedIssuer(gAddress)).rejects.toThrow('RPC timeout');
+
+      // Still unauthorized on-chain; a retry must observe false.
+      simulateContract.mockResolvedValueOnce(StellarSdk.xdr.ScVal.scvBool(false));
+      expect(await isAuthorizedIssuer(gAddress)).toBe(false);
+      expect(simulateContract).toHaveBeenCalledTimes(2);
+    });
+
+    it('issuerMiddleware fails closed when the RPC call rejects', async () => {
+      simulateContract.mockRejectedValueOnce(new Error('RPC unavailable'));
+
+      const req = { user: { role: 'issuer', wallet: gAddress } };
+      const res = {
+        status: jest.fn().mockReturnThis(),
+        json: jest.fn().mockReturnThis()
+      };
+      const next = jest.fn();
+
+      await expect(issuerMiddleware(req, res, next)).rejects.toThrow('RPC unavailable');
+      expect(next).not.toHaveBeenCalled();
+    });
+
+    it('does not cache authorization when the RPC response is malformed', async () => {
+      simulateContract.mockResolvedValueOnce(undefined);
+
+      let result;
+      try {
+        result = await isAuthorizedIssuer(gAddress);
+      } catch (err) {
+        result = undefined;
+      }
+      expect(result).not.toBe(true);
+
+      // A subsequent valid response must be fetched fresh.
+      simulateContract.mockResolvedValueOnce(StellarSdk.xdr.ScVal.scvBool(false));
+      expect(await isAuthorizedIssuer(gAddress)).toBe(false);
+      expect(simulateContract).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe('concurrent access', () => {
+    it('returns consistent results for concurrent calls for the same wallet', async () => {
+      simulateContract.mockResolvedValue(StellarSdk.xdr.ScVal.scvBool(true));
+
+      const results = await Promise.all([
+        isAuthorizedIssuer(gAddress),
+        isAuthorizedIssuer(gAddress),
+        isAuthorizedIssuer(gAddress)
+      ]);
+
+      expect(results).toEqual([true, true, true]);
+    });
+
+    it('returns consistent false results for concurrent calls for an unauthorized wallet', async () => {
+      simulateContract.mockResolvedValue(StellarSdk.xdr.ScVal.scvBool(false));
+
+      const results = await Promise.all([
+        isAuthorizedIssuer(gAddress),
+        isAuthorizedIssuer(gAddress),
+        isAuthorizedIssuer(gAddress)
+      ]);
+
+      expect(results).toEqual([false, false, false]);
+    });
+
+    it('concurrent middleware checks reject a revoked issuer consistently', async () => {
+      simulateContract.mockResolvedValue(StellarSdk.xdr.ScVal.scvBool(false));
+
+      const makeReq = () => ({ user: { role: 'issuer', wallet: gAddress } });
+      const makeRes = () => ({
+        status: jest.fn().mockReturnThis(),
+        json: jest.fn().mockReturnThis()
+      });
+
+      const reqs = [makeReq(), makeReq(), makeReq()];
+      const responses = [makeRes(), makeRes(), makeRes()];
+      const nexts = [jest.fn(), jest.fn(), jest.fn()];
+
+      await Promise.all(
+        reqs.map((req, i) => issuerMiddleware(req, responses[i], nexts[i]))
+      );
+
+      responses.forEach((res) => {
+        expect(res.status).toHaveBeenCalledWith(403);
+      });
+      nexts.forEach((next) => {
+        expect(next).not.toHaveBeenCalled();
+      });
+    });
+
+    it('concurrent calls with mixed RPC outcomes never authorize an unauthorized issuer', async () => {
+      simulateContract
+        .mockResolvedValueOnce(StellarSdk.xdr.ScVal.scvBool(false))
+        .mockRejectedValueOnce(new Error('RPC unavailable'))
+        .mockResolvedValueOnce(StellarSdk.xdr.ScVal.scvBool(false));
+
+      const settled = await Promise.allSettled([
+        isAuthorizedIssuer(gAddress),
+        isAuthorizedIssuer(gAddress),
+        isAuthorizedIssuer(gAddress)
+      ]);
+
+      for (const outcome of settled) {
+        if (outcome.status === 'fulfilled') {
+          expect(outcome.value).toBe(false);
+        } else {
+          expect(outcome.reason).toBeInstanceOf(Error);
+        }
       }
     });
   });

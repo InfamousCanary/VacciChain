@@ -10,7 +10,7 @@
     "migrate:status": "node scripts/migrate.mjs --status",
     "test": "jest --forceExit",
     "test:swagger": "node scripts/check-swagger-coverage.js",
-    "test:coverage": "c8 --check-coverage --lines 70 --functions 70 --branches 70 jest --forceExit",
+    "test:coverage": "c8 --reporter=text --reporter=lcov --reporter=json-summary --check-coverage --lines 70 --functions 70 --branches 70 jest --forceExit",
     "lint": "eslint src",
     "docs:check": "node scripts/check-openapi.js",
     "seed": "node scripts/seed_demo.mjs",

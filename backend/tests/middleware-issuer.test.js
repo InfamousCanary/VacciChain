@@ -229,7 +229,7 @@ describe('issuerMiddleware — missing wallet in token', () => {
   });
 });
 
-describe('issuerMiddleware — contract allowlist check error', () => {
+describe('issuerMiddleware — contract allowlist check error (fail-closed)', () => {
   it('returns 500 when isAuthorizedIssuer throws', async () => {
     isAuthorizedIssuer.mockRejectedValue(new Error('RPC timeout'));
     const req = makeReq();
@@ -242,6 +242,173 @@ describe('issuerMiddleware — contract allowlist check error', () => {
     expect(res.json).toHaveBeenCalledWith({ error: 'Failed to verify issuer authorization' });
     expect(next).not.toHaveBeenCalled();
     expect(logger.error).toHaveBeenCalled();
+  });
+
+  it('never authorizes when the RPC fails with a network error', async () => {
+    isAuthorizedIssuer.mockRejectedValue(new Error('ECONNREFUSED'));
+    const req = makeReq();
+    const res = makeRes();
+    const next = jest.fn();
+
+    await issuerMiddleware(req, res, next);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(res.status).toHaveBeenCalledWith(500);
+    expect(res.json).toHaveBeenCalledWith({ error: 'Failed to verify issuer authorization' });
+  });
+
+  it('never authorizes when the cache/storage layer throws', async () => {
+    isAuthorizedIssuer.mockRejectedValue(new Error('cache backend unavailable'));
+    const req = makeReq();
+    const res = makeRes();
+    const next = jest.fn();
+
+    await issuerMiddleware(req, res, next);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(res.status).toHaveBeenCalledWith(500);
+    expect(res.json).toHaveBeenCalledWith({ error: 'Failed to verify issuer authorization' });
+  });
+
+  it('fails closed on a non-Error rejection value', async () => {
+    isAuthorizedIssuer.mockRejectedValue('unexpected failure');
+    const req = makeReq();
+    const res = makeRes();
+    const next = jest.fn();
+
+    await issuerMiddleware(req, res, next);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(res.status).toHaveBeenCalledWith(500);
+    expect(res.json).toHaveBeenCalledWith({ error: 'Failed to verify issuer authorization' });
+  });
+
+  it('fails closed on every request while the RPC keeps failing', async () => {
+    isAuthorizedIssuer.mockRejectedValue(new Error('RPC timeout'));
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const res = makeRes();
+      const next = jest.fn();
+
+      await issuerMiddleware(makeReq(), res, next);
+
+      expect(next).not.toHaveBeenCalled();
+      expect(res.status).toHaveBeenCalledWith(500);
+    }
+
+    expect(isAuthorizedIssuer).toHaveBeenCalledTimes(3);
+  });
+
+  it('denies access when the cache returns a revoked/unknown state', async () => {
+    isAuthorizedIssuer.mockResolvedValue(false);
+    const req = makeReq();
+    const res = makeRes();
+    const next = jest.fn();
+
+    await issuerMiddleware(req, res, next);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(res.status).toHaveBeenCalledWith(403);
+    expect(res.json).toHaveBeenCalledWith({
+      error: 'Issuer authorization revoked or not found on-chain',
+    });
+  });
+
+  it('denies access when the cache returns a non-true truthy value', async () => {
+    isAuthorizedIssuer.mockResolvedValue(undefined);
+    const req = makeReq();
+    const res = makeRes();
+    const next = jest.fn();
+
+    await issuerMiddleware(req, res, next);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(res.status).toHaveBeenCalledWith(403);
+  });
+});
+
+describe('issuerMiddleware — concurrent access', () => {
+  it('handles concurrent authorized requests consistently', async () => {
+    isAuthorizedIssuer.mockResolvedValue(true);
+
+    const results = await Promise.all(
+      Array.from({ length: 5 }, () => {
+        const res = makeRes();
+        const next = jest.fn();
+        return issuerMiddleware(makeReq(), res, next).then(() => ({ res, next }));
+      })
+    );
+
+    for (const { res, next } of results) {
+      expect(next).toHaveBeenCalledTimes(1);
+      expect(res.status).not.toHaveBeenCalled();
+    }
+    expect(isAuthorizedIssuer).toHaveBeenCalledTimes(5);
+  });
+
+  it('handles concurrent unauthorized requests consistently', async () => {
+    isAuthorizedIssuer.mockResolvedValue(false);
+
+    const results = await Promise.all(
+      Array.from({ length: 5 }, () => {
+        const res = makeRes();
+        const next = jest.fn();
+        return issuerMiddleware(makeReq(), res, next).then(() => ({ res, next }));
+      })
+    );
+
+    for (const { res, next } of results) {
+      expect(next).not.toHaveBeenCalled();
+      expect(res.status).toHaveBeenCalledWith(403);
+    }
+    expect(isAuthorizedIssuer).toHaveBeenCalledTimes(5);
+  });
+
+  it('fails closed for concurrent requests when the RPC rejects', async () => {
+    isAuthorizedIssuer.mockRejectedValue(new Error('RPC timeout'));
+
+    const results = await Promise.all(
+      Array.from({ length: 5 }, () => {
+        const res = makeRes();
+        const next = jest.fn();
+        return issuerMiddleware(makeReq(), res, next).then(() => ({ res, next }));
+      })
+    );
+
+    for (const { res, next } of results) {
+      expect(next).not.toHaveBeenCalled();
+      expect(res.status).toHaveBeenCalledWith(500);
+    }
+    expect(isAuthorizedIssuer).toHaveBeenCalledTimes(5);
+  });
+
+  it('does not let a concurrent authorized result authorize a revoked request', async () => {
+    isAuthorizedIssuer
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(false)
+      .mockRejectedValueOnce(new Error('RPC timeout'));
+
+    const res1 = makeRes();
+    const next1 = jest.fn();
+    const res2 = makeRes();
+    const next2 = jest.fn();
+    const res3 = makeRes();
+    const next3 = jest.fn();
+
+    await Promise.all([
+      issuerMiddleware(makeReq(), res1, next1),
+      issuerMiddleware(makeReq(), res2, next2),
+      issuerMiddleware(makeReq(), res3, next3),
+    ]);
+
+    expect(next1).toHaveBeenCalledTimes(1);
+    expect(res1.status).not.toHaveBeenCalled();
+
+    expect(next2).not.toHaveBeenCalled();
+    expect(res2.status).toHaveBeenCalledWith(403);
+
+    expect(next3).not.toHaveBeenCalled();
+    expect(res3.status).toHaveBeenCalledWith(500);
   });
 });
 
