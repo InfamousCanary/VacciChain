@@ -167,6 +167,51 @@ Run this checklist for any change touching status, badge, or verification UI.
 
 ---
 
+## Automated Accessibility Checks (axe)
+
+Automated [axe](https://github.com/dequelabs/axe-core) checks run as part of the browser test suite against representative routes and modal/form states (landing, patient dashboard, issuer dashboard, verify page, wallet connect modal, and the issuer/onboarding forms). Any violation of the configured WCAG 2.1 AA rule set fails the run.
+
+### Exception registry
+
+Known, accepted violations are tracked in a single registry file (the axe exception list consumed by the browser tests). Blanket rule suppression (e.g. disabling a rule globally or for the whole app) is not allowed. Each entry must be scoped as narrowly as possible and must include all of the following fields:
+
+| Field | Description |
+|-------|-------------|
+| `rule` | The axe rule id being excepted (e.g. `color-contrast`). |
+| `selector` | A CSS selector scoping the exception to the specific element(s). Must be as narrow as possible — never a bare page/root selector. |
+| `owner` | A named person or team responsible for fixing or renewing the exception. |
+| `expiry` | An ISO date (`YYYY-MM-DD`) after which the exception is no longer valid. |
+| `reason` | Why the exception exists and the tracking issue for the fix. |
+
+Example entry shape:
+
+```json
+{
+  "rule": "color-contrast",
+  "selector": "#legacy-banner .banner-note",
+  "owner": "frontend-team",
+  "expiry": "2026-09-30",
+  "reason": "Tracked in #123; contrast fix scheduled with banner redesign."
+}
+```
+
+### Expiry enforcement
+
+- The browser test run compares each exception's `expiry` against the current date.
+- An exception whose `expiry` is in the past fails CI, even if the underlying axe violation is still present. This prevents exceptions from silently becoming permanent.
+- An exception that no longer matches any reported violation is also flagged so stale entries are removed rather than left in place.
+- Entries missing `owner`, `expiry`, `selector`, or `reason` fail CI.
+
+### Adding or renewing an exception
+
+1. Confirm the violation cannot be fixed within the current change; prefer fixing it.
+2. Add (or update) a registry entry with the narrowest possible `selector`, a named `owner`, a `reason` linking the tracking issue, and an `expiry` date (default maximum 90 days).
+3. Get review approval from an accessibility reviewer or the owning team's maintainer.
+4. To renew, update the `expiry` date and `reason` in a reviewed PR before the current date passes; renewals require the same review as new exceptions.
+5. Remove the entry once the underlying violation is fixed.
+
+---
+
 ## Notes
 
 - The application uses a single dark theme. There is no light mode; light-mode contrast is not applicable.

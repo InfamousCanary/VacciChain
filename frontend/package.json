@@ -14,6 +14,7 @@
     "react-router-dom": "6.30.3"
   },
   "devDependencies": {
+    "@axe-core/playwright": "4.10.1",
     "@babel/preset-env": "7.29.7",
     "@babel/preset-react": "7.29.7",
     "@playwright/test": "1.60.0",
@@ -41,6 +42,11 @@
     "test:e2e:ui": "playwright test --ui",
     "test:e2e:debug": "playwright test --debug",
     "test:e2e:xss": "playwright test xss-security.spec.js",
+    "test:e2e:consent": "playwright test consent.spec.js",
+    "test:e2e:verify": "playwright test verification.spec.js",
+    "test:e2e:a11y": "playwright test accessibility.spec.js",
+    "test:e2e:visual": "playwright test visual-regression.spec.js",
+    "test:e2e:all": "playwright test",
     "test:e2e:report": "playwright show-report",
     "build-report": "vite build && echo '--- Bundle Budget ---' && echo 'Route chunks: target < 100KB gzip each' && echo 'Vendor chunks: target < 150KB gzip each' && ls -lh dist/assets/*.js 2>/dev/null | awk '{print $NF, $5}' || true"
   }
