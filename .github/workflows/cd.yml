@@ -139,7 +139,8 @@ jobs:
     needs:
       - decide
       - policy
-    if: needs.decide.outputs.action != 'no-op'
+      - restore-drill
+    if: needs.decide.outputs.action != 'no-op' && needs.restore-drill.outputs.evidence_ok == 'true'
     environment: production
     defaults:
       run:
@@ -253,8 +254,82 @@ jobs:
 
   restore-drill:
     # Scheduled restore drills are defined in .github/workflows/restore-drill.yml
-    # (cron cadence documented there). This job is intentionally a no-op here.
+    # (cron cadence documented there). This job validates that the latest drill
+    # evidence is fresh and successful before production promotion is allowed.
     runs-on: ubuntu-latest
+    needs:
+      - decide
+    if: needs.decide.outputs.action != 'no-op'
+    outputs:
+      evidence_ok: ${{ steps.gate.outputs.evidence_ok }}
     steps:
-      - name: Restore drill reference
-        run: echo "Restore drills run via .github/workflows/restore-drill.yml"
+      - uses: actions/checkout@v4
+
+      - name: Validate restore drill evidence
+        id: gate
+        env:
+          EVIDENCE_FILE: ${{ vars.RESTORE_DRILL_EVIDENCE_FILE || 'docs/operations/restore-drill-evidence.json' }}
+          MAX_AGE_DAYS: ${{ vars.RESTORE_DRILL_MAX_AGE_DAYS || '30' }}
+        run: |
+          set -euo pipefail
+          echo "### Restore drill evidence" >> "$GITHUB_STEP_SUMMARY"
+
+          if [ ! -f "$EVIDENCE_FILE" ]; then
+            echo "::error::Restore drill evidence file '$EVIDENCE_FILE' is missing. Production promotion is blocked."
+            echo "Restore drill evidence: MISSING ($EVIDENCE_FILE)" >> "$GITHUB_STEP_SUMMARY"
+            echo "evidence_ok=false" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+          STATUS=$(jq -r '.status // empty' "$EVIDENCE_FILE")
+          DRILLED_AT=$(jq -r '.drilled_at // empty' "$EVIDENCE_FILE")
+          RTO_MINUTES=$(jq -r '.rto_minutes // empty' "$EVIDENCE_FILE")
+          RPO_MINUTES=$(jq -r '.rpo_minutes // empty' "$EVIDENCE_FILE")
+
+          {
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Evidence file | \`$EVIDENCE_FILE\` |"
+            echo "| Status | ${STATUS:-unknown} |"
+            echo "| Drilled at | ${DRILLED_AT:-unknown} |"
+            echo "| Measured RTO (minutes) | ${RTO_MINUTES:-unknown} |"
+            echo "| Measured RPO (minutes) | ${RPO_MINUTES:-unknown} |"
+            echo "| Max age (days) | $MAX_AGE_DAYS |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$STATUS" != "success" ]; then
+            echo "::error::Latest restore drill did not succeed (status: ${STATUS:-missing}). Production promotion is blocked."
+            echo "evidence_ok=false" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+          if [ -z "$DRILLED_AT" ]; then
+            echo "::error::Restore drill evidence is missing a drilled_at timestamp. Production promotion is blocked."
+            echo "evidence_ok=false" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+          DRILLED_EPOCH=$(date -u -d "$DRILLED_AT" +%s 2>/dev/null || true)
+          if [ -z "$DRILLED_EPOCH" ]; then
+            echo "::error::Restore drill evidence has an unparseable drilled_at timestamp '$DRILLED_AT'. Production promotion is blocked."
+            echo "evidence_ok=false" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+          NOW_EPOCH=$(date -u +%s)
+          AGE_SECONDS=$(( NOW_EPOCH - DRILLED_EPOCH ))
+          MAX_AGE_SECONDS=$(( MAX_AGE_DAYS * 86400 ))
+          if [ "$AGE_SECONDS" -gt "$MAX_AGE_SECONDS" ]; then
+            echo "::error::Restore drill evidence is stale (drilled at $DRILLED_AT, older than $MAX_AGE_DAYS days). Production promotion is blocked."
+            echo "evidence_ok=false" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+          if [ -z "$RTO_MINUTES" ] || [ -z "$RPO_MINUTES" ]; then
+            echo "::error::Restore drill evidence is missing measured recovery objectives (rto_minutes/rpo_minutes). Production promotion is blocked."
+            echo "evidence_ok=false" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+          echo "Restore drill evidence is fresh and successful (drilled at $DRILLED_AT)."
+          echo "evidence_ok=true" >> "$GITHUB_OUTPUT"

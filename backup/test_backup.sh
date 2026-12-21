@@ -128,6 +128,121 @@ else
   exit 1
 fi
 
+echo "Testing restore drill..."
+RESTORE_DIR="/tmp/restore_drill"
+RESTORE_EVIDENCE_FILE="/tmp/restore_drill_evidence.json"
+rm -rf "$RESTORE_DIR" "$RESTORE_EVIDENCE_FILE"
+mkdir -p "$RESTORE_DIR"
+
+# Recreate a valid source DB for the drill
+echo "valid-db-content" > /tmp/data/vaccichain.db
+
+# Mock `aws s3 cp` download for restore (s3://bucket/key -> local path)
+cat << 'EOF' > /tmp/mock_bin/aws
+#!/bin/sh
+if [ "$1" = "s3" ] && [ "$2" = "cp" ]; then
+  # Download direction: s3://... <local>
+  case "$3" in
+    s3://*)
+      if [ -n "$MOCK_RESTORE_FAIL" ]; then
+        echo "Mock download failure for $3" >&2
+        exit 1
+      fi
+      echo "Mock download $3 to $4"
+      echo "restored-db-content" > "$4"
+      exit 0
+      ;;
+  esac
+  # Upload direction
+  if [ -n "$MOCK_CP_FAIL" ]; then
+    echo "Mock upload failure for $3" >&2
+    exit 1
+  fi
+  echo "Mock upload $3 to $4"
+  echo "$4" >> /tmp/mock_s3_uploads.txt
+elif [ "$1" = "s3" ] && [ "$2" = "ls" ]; then
+  echo "2023-01-01 12:00:00 1234 vaccichain_20200101_000000.db"
+  echo "2023-01-01 12:00:00 1234 vaccichain_20230101_000000.db"
+  echo "2023-01-01 12:00:00 1234 vaccichain_20990101_000000.db"
+elif [ "$1" = "s3" ] && [ "$2" = "rm" ]; then
+  echo "Mock delete $3"
+  echo "$3" >> /tmp/mock_s3_deletes.txt
+fi
+EOF
+chmod +x /tmp/mock_bin/aws
+
+# Latest backup identifier (most recent timestamp) from the mock listing
+LATEST_BACKUP="vaccichain_20990101_000000.db"
+RESTORE_TARGET="$RESTORE_DIR/$LATEST_BACKUP"
+
+# Measure RTO: time to restore the backup into the temporary database
+RTO_START=$(date +%s)
+aws s3 cp "s3://$S3_BUCKET_NAME/$LATEST_BACKUP" "$RESTORE_TARGET"
+RESTORE_EXIT=$?
+RTO_END=$(date +%s)
+RTO_SECONDS=$((RTO_END - RTO_START))
+
+# Measure RPO: age of the latest backup relative to now (seconds)
+BACKUP_TS=$(echo "$LATEST_BACKUP" | sed -n 's/^vaccichain_\([0-9]\{8\}\)_\([0-9]\{6\}\)\.db$/\1 \2/p')
+if [ -n "$BACKUP_TS" ]; then
+  BACKUP_EPOCH=$(date -d "$(echo "$BACKUP_TS" | sed 's/\([0-9]\{4\}\)\([0-9]\{2\}\)\([0-9]\{2\}\) \([0-9]\{2\}\)\([0-9]\{2\}\)\([0-9]\{2\}\)/\1-\2-\3 \4:\5:\6/')" +%s 2>/dev/null || echo 0)
+  NOW_EPOCH=$(date +%s)
+  RPO_SECONDS=$((NOW_EPOCH - BACKUP_EPOCH))
+  [ "$RPO_SECONDS" -lt 0 ] && RPO_SECONDS=0
+else
+  RPO_SECONDS=-1
+fi
+
+# Integrity / post-restore validation checks
+INTEGRITY_RESULT="fail"
+if [ "$RESTORE_EXIT" -eq 0 ] && [ -s "$RESTORE_TARGET" ] && grep -q "restored-db-content" "$RESTORE_TARGET"; then
+  INTEGRITY_RESULT="pass"
+fi
+
+# Policy thresholds for recovery objectives
+RTO_THRESHOLD_SECONDS="${RTO_THRESHOLD_SECONDS:-3600}"
+RPO_THRESHOLD_SECONDS="${RPO_THRESHOLD_SECONDS:-86400}"
+
+DRILL_STATUS="pass"
+if [ "$INTEGRITY_RESULT" != "pass" ]; then
+  DRILL_STATUS="fail"
+fi
+if [ "$RTO_SECONDS" -gt "$RTO_THRESHOLD_SECONDS" ]; then
+  DRILL_STATUS="fail"
+fi
+if [ "$RPO_SECONDS" -lt 0 ] || [ "$RPO_SECONDS" -gt "$RPO_THRESHOLD_SECONDS" ]; then
+  DRILL_STATUS="fail"
+fi
+
+DRILL_TIMESTAMP=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+cat << EOF > "$RESTORE_EVIDENCE_FILE"
+{
+  "timestamp": "$DRILL_TIMESTAMP",
+  "backup_identifier": "$LATEST_BACKUP",
+  "integrity_result": "$INTEGRITY_RESULT",
+  "rto_seconds": $RTO_SECONDS,
+  "rpo_seconds": $RPO_SECONDS,
+  "rto_threshold_seconds": $RTO_THRESHOLD_SECONDS,
+  "rpo_threshold_seconds": $RPO_THRESHOLD_SECONDS,
+  "status": "$DRILL_STATUS"
+}
+EOF
+
+if [ "$DRILL_STATUS" = "pass" ]; then
+  echo "✅ Restore drill passed (RTO=${RTO_SECONDS}s, RPO=${RPO_SECONDS}s)."
+else
+  echo "❌ Test failed: restore drill did not pass (integrity=$INTEGRITY_RESULT, RTO=${RTO_SECONDS}s, RPO=${RPO_SECONDS}s)."
+  cat "$RESTORE_EVIDENCE_FILE"
+  exit 1
+fi
+
+if [ -f "$RESTORE_EVIDENCE_FILE" ] && grep -q '"status": "pass"' "$RESTORE_EVIDENCE_FILE"; then
+  echo "✅ Restore drill evidence emitted to $RESTORE_EVIDENCE_FILE."
+else
+  echo "❌ Test failed: restore drill evidence missing or invalid."
+  exit 1
+fi
+
 # Cleanup
-rm -rf /tmp/mock_bin /tmp/data /tmp/mock_s3_deletes.txt /tmp/mock_s3_uploads.txt "$BACKUP_METRICS_FILE"
+rm -rf /tmp/mock_bin /tmp/data /tmp/mock_s3_deletes.txt /tmp/mock_s3_uploads.txt "$BACKUP_METRICS_FILE" "$RESTORE_DIR"
 echo "✅ All tests passed successfully!"

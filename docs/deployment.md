@@ -34,6 +34,7 @@ This guide covers deploying VacciChain to a production environment on AWS ECS Fa
 17. [Terraform Dependency Scanning](#17-terraform-dependency-scanning)
 18. [Canary / Blue-Green Deployment and Rollback Drills](#18-canary--blue-green-deployment-and-rollback-drills)
 19. [Image and Artifact Retention Policy](#19-image-and-artifact-retention-policy)
+20. [Backup Restore Validation Gate](#20-backup-restore-validation-gate)
 
 ---
 
@@ -44,6 +45,7 @@ Complete these steps before touching any infrastructure.
 - [ ] External security audit completed and all critical findings resolved
 - [ ] All tests passing: `npm test` (backend), `cargo test` (contracts), `pytest` (python-service)
 - [ ] Staging smoke tests passing (`npm run smoke:staging` against staging) — production promotion is blocked otherwise
+- [ ] Latest restore drill succeeded and is within the freshness window, with measured RTO/RPO recorded (see [section 20](#20-backup-restore-validation-gate)) — production promotion is blocked otherwise
 - [ ] Dependency scans clean: `npm audit`, `cargo audit`, `pip audit`
 - [ ] Terraform provider/module scan clean (see [section 14](#14-terraform-dependency-scanning))
 - [ ] Base images pinned to controlled tags or digests (see [section 13](#13-base-image-pinning-and-update-cadence))
@@ -765,6 +767,7 @@ A policy job runs before any deploy job and blocks production deploys unless all
 - the ref is `main` (staging is restricted to `develop`)
 - the triggering event is `push` or an approved `workflow_dispatch` — `pull_request` and other events are rejected for production
 - the `ci-required` check succeeded for the same commit
+- the latest restore-drill evidence is present, successful, and fresh, with measured RTO/RPO (see [section 20](#20-backup-restore-validation-gate))
 - the `production` environment approval has been granted
 
 If any condition fails, the deploy job is skipped and the workflow fails the gate. This prevents a production deploy from an unapproved branch or event even if the environment is misconfigured.
@@ -1581,6 +1584,63 @@ Cleanup jobs run in dry-run mode first and log every candidate for deletion; any
 
 ---
 
+## 20. Backup Restore Validation Gate
+
+Recovery readiness is a verifiable release requirement, not an operational assumption. Production promotion requires **fresh, successful restore-drill evidence** with measured recovery objectives; missing or failed evidence blocks promotion.
+
+### 20.1 Required Evidence
+
+Every release record must include the latest successful restore drill:
+
+| Field | Requirement |
+|---|---|
+| **Drill timestamp (UTC)** | Within the freshness window (default: 30 days; configurable via release policy) |
+| **Backup reference** | The backup file/S3 object restored, with its checksum |
+| **Integrity check** | `PRAGMA integrity_check` returned `ok` on the restored database |
+| **Measured RTO** | Wall-clock time from restore start to service healthy (`/health/ready` returning 200) |
+| **Measured RPO** | Age of the newest record in the restored database relative to the drill start |
+| **Outcome** | `pass` or `fail`, with the operator and any issues noted |
+
+Recovery objectives (RTO/RPO targets) are defined in the release policy; a drill whose measured values exceed the targets is recorded as `fail`.
+
+### 20.2 Running a Restore Drill
+
+Follow the restore procedure in [section 12.3](#123-backup-and-restore) against a non-production environment (staging or an isolated restore target):
+
+```bash
+# 1. Record the drill start time
+DRILL_START=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+# 2. Restore the chosen backup to a scratch path and verify integrity
+sqlite3 /data/backups/<BACKUP_FILE> "PRAGMA integrity_check;"
+# Expected: ok
+
+# 3. Start the backend against the restored database and wait for readiness
+curl -sf https://staging.yourdomain.com/health/ready
+# Expected: {"status":"ready",...}
+
+# 4. Record the drill end time and compute RTO
+DRILL_END=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+# 5. Compute RPO: newest record timestamp in the restored database vs. DRILL_START
+sqlite3 /data/restored/vaccichain.db \
+  "SELECT MAX(created_at) FROM vaccination_records;"
+```
+
+Record the drill result (timestamp, backup reference, integrity check, measured RTO/RPO, outcome) in the release evidence store referenced by the release checklist.
+
+### 20.3 Enforcement
+
+The CD and deploy workflows (`.github/workflows/cd.yml`) evaluate the restore-drill evidence in the pre-deploy policy gate (see [section 9.3](#93-configure-github-actions-for-cicd)) before any production promotion:
+
+- **Missing evidence** — no restore-drill record exists for the release, or the latest record is older than the freshness window: promotion is **blocked**.
+- **Failed evidence** — the latest drill outcome is `fail`, or measured RTO/RPO exceed the policy targets: promotion is **blocked**.
+- **Passing evidence** — the latest drill is `pass`, fresh, and within the recovery objectives: promotion may proceed once the other gates pass.
+
+The gate fails closed: if the evidence cannot be read or validated, promotion is blocked. Do not override the gate to ship a release; run a new restore drill, record the evidence, and re-run the pipeline.
+
+---
+
 ## 13. Multisig Admin Configuration
 
 On-chain admin operations are protected by a multisignature policy. The authoritative record of the signer set, threshold, key custody, and approval procedures lives in [`docs/admin-multisig.md`](./admin-multisig.md) (issue #83).
@@ -1612,6 +1672,7 @@ If a signer key is lost or a custodian is unavailable, follow the recovery proce
 - [Persistence Migration](./persistence-migration.md) — Moving the event index to PostgreSQL
 - [Staging Setup](./staging-setup.md) — Staging environment reference
 - [Staging Smoke Tests](./staging-setup.md#smoke-tests) — Release-level smoke-test gate that blocks production promotion
+- [Backup Restore Validation Gate](#20-backup-restore-validation-gate) — Restore-drill evidence required for production promotion
 - [Infra Security Exceptions](../infra/security-exceptions.md) — Documented scan exceptions
 - [Stellar Documentation](https://developers.stellar.org/)
 - [AWS ECS Fargate](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/AWS_Fargate.html)

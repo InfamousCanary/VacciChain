@@ -233,6 +233,99 @@ Heavy work is bounded and executed off the request path:
 - **Observability**: Job queue depth, execution duration, and failure counts
   are logged and included in benchmark summaries so regressions are visible.
 
+## Load Test Scenarios (Backlog #174, #175)
+
+Load tests establish safe capacity baselines for the most exposed and
+resource-intensive API paths. They run against a dedicated staging backend
+(never production) and are driven by the load-test harness in
+`backend/load-tests/`. Each run emits a JSON summary containing latency
+percentiles, error rates, and resource saturation, which CI compares against the
+pass thresholds below.
+
+### Scenario 1: Public Verification and Batch Endpoints (#174)
+
+Models realistic public traffic against the read-heavy verification paths.
+
+**Request mix** (weights are per 100 requests):
+
+| Endpoint | Weight | Notes |
+| --- | --- | --- |
+| `GET /verify/:id` | 55 | Single vaccination verification |
+| `POST /verify/batch` | 20 | Batch verification, 10–50 items per request |
+| `GET /vaccinations/:id` | 15 | Record lookup |
+| `GET /health` | 10 | Liveness probe |
+
+**Rate-limit pacing**: requests are issued per simulated client identity
+(API key or IP) at the configured public rate limit, with a small burst
+allowance. The scenario asserts that requests within the limit succeed and that
+requests above the limit receive `429` with `Retry-After` — the harness counts
+unexpected `429`s as errors.
+
+**Simulated upstream latency**: the staging environment injects latency on
+upstream dependencies (database and Soroban RPC) using a configurable delay
+profile (default: 20ms p50, 80ms p95) so that handler time is measured
+realistically rather than against a zero-latency local stack.
+
+**Load profile**: ramp from 10 to 200 virtual users over 2 minutes, hold for 5
+minutes, then ramp down. Batch sizes are capped at the documented maximum
+(500 items) and over-limit batches are expected to be rejected with `400`.
+
+### Scenario 2: Concurrent Mint Requests (#175)
+
+Models realistic issuer submission bursts, including duplicate submissions.
+
+**Request mix**: `POST /vaccinations` (mint) at 90% weight and
+`GET /vaccinations/:id` at 10% weight, driven by a pool of issuer identities.
+
+**Duplicate-record assertion**: each logical mint request is submitted
+concurrently (default: 5 duplicate submissions per logical request, staggered by
+0–250ms) with the same idempotency key. After the run the harness asserts that
+exactly one vaccination record exists per logical request and that all duplicate
+responses return the same record identifier. Any duplicate record fails the
+scenario.
+
+**Rate-limit and RPC budget checks**: the scenario asserts that issuer rate
+limits are enforced (excess requests receive `429`) and that Soroban RPC
+consumption — measured as RPC calls per successful mint and total RPC calls per
+minute — stays within the documented operational budget. Exceeding the RPC
+budget fails the scenario even if latency thresholds pass.
+
+### Pass Thresholds
+
+CI enforces the following thresholds on every load-test run. A run fails if any
+threshold is breached.
+
+| Metric | Threshold |
+| --- | --- |
+| p50 latency | ≤ 150ms |
+| p95 latency | ≤ 400ms |
+| p99 latency | ≤ 800ms |
+| Error rate (5xx + unexpected 4xx) | ≤ 0.5% |
+| CPU saturation (peak, per backend instance) | ≤ 75% |
+| Memory saturation (peak, per backend instance) | ≤ 80% |
+| Duplicate records under concurrent mint | 0 |
+| RPC calls per successful mint | ≤ documented budget |
+
+Latency percentiles are computed over successful responses only; errors are
+tracked separately via the error-rate ceiling. Resource saturation is sampled
+from the backend process (`process.cpuUsage()` and `process.memoryUsage()`)
+every second during the hold phase and reported as the peak value.
+
+### Running Load Tests Locally
+
+```bash
+# Start the backend against a staging database
+cd backend && npm run dev
+
+# In another terminal, run the scenarios
+npm run loadtest -- --scenario public-verify
+npm run loadtest -- --scenario concurrent-mint
+```
+
+Results are written to `load-test-results/` as timestamped JSON files and
+summarized in the CI job summary alongside the pass/fail status of each
+threshold.
+
 ## References
 
 - [autocannon](https://github.com/mcollina/autocannon) - HTTP benchmarking tool

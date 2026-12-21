@@ -378,6 +378,41 @@ jobs:
           fi
           echo "Staging smoke tests passed for $TARGET_SHA. Proceeding with production promotion."
 
+      - name: Require successful backup restore drill evidence
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RESTORE_WORKFLOW: restore-drill.yml
+          MAX_EVIDENCE_AGE_DAYS: "30"
+        run: |
+          set -euo pipefail
+          echo "Checking latest successful '$RESTORE_WORKFLOW' run..."
+          RUN_JSON=$(gh run list \
+            --workflow "$RESTORE_WORKFLOW" \
+            --status success \
+            --limit 1 \
+            --json conclusion,status,createdAt,databaseId,headSha)
+          RUN_ID=$(echo "$RUN_JSON" | jq -r '.[0].databaseId // "none"')
+          CONCLUSION=$(echo "$RUN_JSON" | jq -r '.[0].conclusion // "none"')
+          CREATED_AT=$(echo "$RUN_JSON" | jq -r '.[0].createdAt // "none"')
+          RUN_SHA=$(echo "$RUN_JSON" | jq -r '.[0].headSha // "none"')
+          if [ "$RUN_ID" = "none" ] || [ "$CONCLUSION" != "success" ]; then
+            echo "::error::No successful backup restore drill evidence found. Blocking production promotion."
+            exit 1
+          fi
+          CREATED_EPOCH=$(date -u -d "$CREATED_AT" +%s)
+          NOW_EPOCH=$(date -u +%s)
+          AGE_DAYS=$(( (NOW_EPOCH - CREATED_EPOCH) / 86400 ))
+          if [ "$AGE_DAYS" -gt "$MAX_EVIDENCE_AGE_DAYS" ]; then
+            echo "::error::Latest successful restore drill (run $RUN_ID, $CREATED_AT) is $AGE_DAYS days old (max $MAX_EVIDENCE_AGE_DAYS). Blocking production promotion."
+            exit 1
+          fi
+          echo "Restore drill evidence verified: run=$RUN_ID commit=$RUN_SHA completed=$CREATED_AT (age ${AGE_DAYS}d)."
+          echo "### Restore drill evidence" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Run ID:** \`$RUN_ID\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Commit:** \`$RUN_SHA\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Completed:** \`$CREATED_AT\` (${AGE_DAYS} days ago)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Conclusion:** \`$CONCLUSION\`" >> "$GITHUB_STEP_SUMMARY"
+
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: vaccichain-wasm
