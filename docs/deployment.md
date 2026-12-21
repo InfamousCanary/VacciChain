@@ -1251,6 +1251,22 @@ The event index remains on **SQLite in WAL mode on the shared EFS mount**, with 
 
 ### 12.3 Backup and Restore
 
+The authoritative backup schedule, retention policy, restore verification steps, and recovery objectives live in [`docs/database-migration-backup.md`](./database-migration-backup.md) and [`docs/restore_procedure.md`](./restore_procedure.md). The summary below must stay aligned with those documents.
+
+**Backup schedule:**
+
+| Backup | Frequency | Destination | Retention |
+|---|---|---|---|
+| Online SQLite backup (`.backup`) | Every 6 hours | `/data/backups` on EFS, then copied to S3 | 35 days |
+| WAL/segment archive | Continuous (5-minute intervals) | S3 (versioned, SSE-encrypted) | 7 days |
+| Weekly full snapshot | Weekly (Sunday 02:00 UTC) | S3 Glacier Instant Retrieval | 1 year |
+| Pre-migration backup | Before every schema migration | S3 | 90 days |
+
+**Recovery objectives (tested — see [`docs/restore_procedure.md`](./restore_procedure.md)):**
+
+- **RPO:** 15 minutes (bounded by the 5-minute WAL archive interval plus upload lag)
+- **RTO:** 60 minutes for a full restore to a healthy backend service
+
 ```bash
 # Consistent online backup (safe while the service is running)
 sqlite3 /data/vaccichain.db ".backup '/data/backups/vaccichain-$(date +%Y%m%d%H%M%S).db'"
@@ -1260,7 +1276,7 @@ sqlite3 /data/backups/<BACKUP_FILE> "PRAGMA integrity_check;"
 # Expected: ok
 ```
 
-Backups are written to `/data/backups` on EFS and copied to S3 on a daily schedule. Restore procedure: stop the backend service, replace `/data/vaccichain.db` with the chosen backup, run `PRAGMA integrity_check`, then restart the service.
+Backups are written to `/data/backups` on EFS and copied to S3 on the schedule above. Restore procedure: stop the backend service, replace `/data/vaccichain.db` with the chosen backup, run `PRAGMA integrity_check`, then restart the service. Follow the full validation procedure in [`docs/restore_procedure.md`](./restore_procedure.md) and record the tested RPO/RTO for each restore drill.
 
 ### 12.4 Failover
 
@@ -1275,13 +1291,15 @@ aws logs tail /ecs/vaccichain-production/backend --filter-pattern "database" --s
 
 ### 12.5 Migration
 
-Schema migrations run automatically at backend startup and are idempotent. Before deploying a release that includes a migration:
+Schema migrations run automatically at backend startup and are idempotent. The full schema upgrade procedure — including rehearsing a migration against a copy of the current production schema in staging — is documented in [`docs/database-migration-backup.md`](./database-migration-backup.md).
+
+Before deploying a release that includes a migration:
 
 1. Take an online backup (section 12.3) and verify its integrity.
-2. Deploy to staging and confirm the migration completes and the smoke test passes.
+2. Restore a recent production backup into staging and run the migration there, following [`docs/database-migration-backup.md`](./database-migration-backup.md); confirm the migration completes and the smoke test passes.
 3. Deploy to production; watch logs for migration errors during the first 10 minutes.
 
-If a migration fails, roll back the service to the previous task definition revision (section 15.1) and restore the pre-migration backup.
+If a migration fails, roll back the service to the previous task definition revision (section 15.1) and restore the pre-migration backup following [`docs/restore_procedure.md`](./restore_procedure.md).
 
 ---
 
@@ -1610,6 +1628,8 @@ If a signer key is lost or a custodian is unavailable, follow the recovery proce
 - [Mainnet Launch Checklist](./mainnet-launch.md) — Pre-launch sign-off checklist
 - [Contract Upgrade Guide](./contract-upgrade.md) — Upgrading the Soroban contract
 - [Persistence Migration](./persistence-migration.md) — Moving the event index to PostgreSQL
+- [Database Migration and Backup](./database-migration-backup.md) — Schema upgrades, backup schedule, retention, and recovery objectives
+- [Restore Procedure](./restore_procedure.md) — Tested restore steps, RPO/RTO, and validation procedure
 - [Staging Setup](./staging-setup.md) — Staging environment reference
 - [Staging Smoke Tests](./staging-setup.md#smoke-tests) — Release-level smoke-test gate that blocks production promotion
 - [Infra Security Exceptions](../infra/security-exceptions.md) — Documented scan exceptions

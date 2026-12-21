@@ -19,6 +19,7 @@ Thank you for your interest in contributing. This guide covers everything you ne
 - [Pull Request Process](#pull-request-process)
 - [Branch Protection Rules](#branch-protection-rules)
 - [Docker Base Image Pinning](#docker-base-image-pinning)
+- [Database Schema, Migration, and Backup Changes](#database-schema-migration-and-backup-changes)
 
 ---
 
@@ -337,7 +338,8 @@ E2E tests run against the full Docker stack. They are also run automatically in 
 2. Run all tests for the services you changed (see [Running Tests](#running-tests)).
 3. Run linters and formatters (see [Code Style and Linting](#code-style-and-linting)).
 4. Update documentation if your changes affect user-facing behavior, environment variables, or API contracts.
-5. Ensure no secrets or `.env` values are included in your commits.
+5. If your changes touch the database schema, add or modify migrations, or affect backup/restore behavior, update [docs/database-migration-backup.md](docs/database-migration-backup.md) and [docs/restore_procedure.md](docs/restore_procedure.md) as described in [Database Schema, Migration, and Backup Changes](#database-schema-migration-and-backup-changes).
+6. Ensure no secrets or `.env` values are included in your commits.
 
 ### Submitting
 
@@ -402,6 +404,18 @@ docker inspect node:20-alpine --format '{{index .RepoDigests 0}}'
 ```
 
 [Renovate](renovate.json) runs daily and opens PRs for digest updates automatically. Digest-only updates are auto-merged; version bumps require manual review.
+
+---
+
+## Database Schema, Migration, and Backup Changes
+
+Changes that alter the database schema, add or edit migrations, or affect backup/restore behavior require extra care and documentation:
+
+- **Schema upgrades and migrations** — follow [docs/database-migration-backup.md](docs/database-migration-backup.md). It describes how to safely apply a migration to a copy of the current production schema in staging before it reaches production, including pre-migration backups and rollback steps.
+- **Backup schedules, retention, and recovery objectives** — also documented in [docs/database-migration-backup.md](docs/database-migration-backup.md), covering backup frequency, retention windows, and the tested RPO/RTO targets.
+- **Restore verification** — follow [docs/restore_procedure.md](docs/restore_procedure.md). It records the tested RPO/RTO and the validation procedure to run after a restore.
+
+When opening a PR that includes any of the above, state in the PR description which documents you updated and summarize the staging migration or restore test you performed.
 
 ---
 
