@@ -8,6 +8,7 @@ const { invokeContract, simulateContract, mintVaccination, sendRpcTimeout, Sorob
 const { resolveContractErrorMessage, mapContractError } = require('../stellar/contractErrors');
 const { audit } = require('../middleware/auditLog');
 const { AppError } = require('../middleware/errors');
+const { getFreshness, getCachedVaccinationRecords, cacheVaccinationRecords } = require('../stellar/connectivity');
 const validate = require('../middleware/validate');
 const { validateQuery } = require('../middleware/validate');
 const { hasConsented } = require('../indexer/db');
@@ -63,6 +64,8 @@ const batchVerifyLimiter = createRateLimiter({
  * - DUPLICATE_RECORD      Contract rejected a duplicate record (409)
  * - CONTRACT_ERROR        Unmapped contract failure (500)
  * - RPC_TIMEOUT           Soroban RPC timed out (504)
+ * - RPC_DEGRADED          Stellar RPC/Horizon unreachable; read served from cache (503)
+ * - TX_UNCONFIRMED        Write submitted but on-chain confirmation could not be verified (503)
  */
 const ERROR_CODES = Object.freeze({
   CONSENT_REQUIRED: 'CONSENT_REQUIRED',
@@ -70,7 +73,30 @@ const ERROR_CODES = Object.freeze({
   DUPLICATE_RECORD: 'DUPLICATE_RECORD',
   CONTRACT_ERROR: 'CONTRACT_ERROR',
   RPC_TIMEOUT: 'RPC_TIMEOUT',
+  RPC_DEGRADED: 'RPC_DEGRADED',
+  TX_UNCONFIRMED: 'TX_UNCONFIRMED',
 });
+
+/**
+ * Build the standard degraded-mode error body ({ error, code, requestId }).
+ */
+function degradedErrorBody(code, message, req, extra = {}) {
+  return {
+    error: message,
+    code,
+    requestId: req.requestId,
+    degraded: true,
+    ...extra,
+  };
+}
+
+/**
+ * Attach freshness metadata to a read response payload.
+ * dataSource is one of 'live' | 'cached' | 'stale'.
+ */
+function withFreshness(payload, freshness) {
+  return { ...payload, freshness };
+}
 
 /**
  * Map a contract error to a stable HTTP status + API error code.
@@ -228,8 +254,28 @@ router.post(
       meta: { token_id: result.tokenId, vaccine_name: normalizedVaccineName, date_administered: normalizedDate, dose_number, dose_series },
     });
 
+    // Never present a write as confirmed unless the transaction was verified on-chain.
+    if (!result || result.confirmed !== true) {
+      audit({
+        actor: req.user.publicKey,
+        action: 'vaccination.issue',
+        target: patient_address,
+        result: 'failure',
+        meta: { error: 'tx_unconfirmed', requestId: req.requestId, transactionHash: result?.hash },
+      });
+      return res.status(503).json(
+        degradedErrorBody(
+          ERROR_CODES.TX_UNCONFIRMED,
+          'Transaction submitted but on-chain confirmation could not be verified. The record is not confirmed yet.',
+          req,
+          { confirmed: false, transactionHash: result?.hash ?? null }
+        )
+      );
+    }
+
     res.json({
       success: true,
+      confirmed: true,
       tokenId: result.tokenId,
       transactionHash: result.hash,
       ledger: result.ledger,
@@ -329,7 +375,26 @@ router.post(
         StellarSdk.Address.fromString(req.user.publicKey).toScVal(),
       ];
 
-      await invokeContract(process.env.ISSUER_SECRET_KEY, 'revoke_vaccination', args, { requestId: req.requestId });
+      const result = await invokeContract(process.env.ISSUER_SECRET_KEY, 'revoke_vaccination', args, { requestId: req.requestId });
+
+      // Never present a write as confirmed unless the transaction was verified on-chain.
+      if (!result || result.confirmed !== true) {
+        audit({
+          actor: req.user.publicKey,
+          action: 'vaccination.revoke',
+          target: String(token_id),
+          result: 'failure',
+          meta: { token_id, error: 'tx_unconfirmed', requestId: req.requestId, transactionHash: result?.hash },
+        });
+        return res.status(503).json(
+          degradedErrorBody(
+            ERROR_CODES.TX_UNCONFIRMED,
+            'Revocation submitted but on-chain confirmation could not be verified. The record is not confirmed as revoked yet.',
+            req,
+            { confirmed: false, transactionHash: result?.hash ?? null }
+          )
+        );
+      }
 
       audit({
         actor: req.user.publicKey,
@@ -341,6 +406,7 @@ router.post(
 
       res.json({
         success: true,
+        confirmed: true,
         token_id,
         revoked: true,
         scope: 'record',
@@ -483,6 +549,8 @@ router.post('/batch-verify', authMiddleware, batchVerifyLimiter, async (req, res
     return res.status(400).json({ error: `Invalid Stellar public key: ${invalid}` });
   }
 
+  const freshness = getFreshness();
+
   try {
     const results = await Promise.all(
       wallets.map(async (wallet) => {
@@ -490,7 +558,7 @@ router.post('/batch-verify', authMiddleware, batchVerifyLimiter, async (req, res
           const args = [StellarSdk.Address.fromString(wallet).toScVal()];
           const result = await simulateContract('verify_vaccination', args);
           const [vaccinated, records] = StellarSdk.scValToNative(result);
-          return { wallet, vaccinated, recordCount: records.length };
+          return { wallet, vaccinated, recordCount: records.length, dataSource: 'live' };
         } catch (err) {
           if (err instanceof SorobanTimeoutError) throw err;
           return { wallet, error: resolveContractErrorMessage(err) };
@@ -498,11 +566,33 @@ router.post('/batch-verify', authMiddleware, batchVerifyLimiter, async (req, res
       })
     );
 
-    res.json({ results });
+    res.json(withFreshness({ results }, { ...freshness, dataSource: 'live', degraded: false }));
   } catch (err) {
     if (err instanceof SorobanTimeoutError) return sendRpcTimeout(res);
+
+    // RPC degraded: serve cached verification results explicitly tagged as cached/stale.
+    const cached = getCachedVaccinationRecords(wallets);
+    if (cached) {
+      return res.status(200).json(
+        withFreshness(
+          { results: cached.results },
+          {
+            dataSource: cached.stale ? 'stale' : 'cached',
+            lastVerifiedAt: cached.lastVerifiedAt ?? null,
+            degraded: true,
+          }
+        )
+      );
+    }
+
     const errorMessage = resolveContractErrorMessage(err);
-    next(new AppError('rpc_error', errorMessage, 500));
+    return res.status(503).json(
+      degradedErrorBody(
+        ERROR_CODES.RPC_DEGRADED,
+        'Stellar RPC is unreachable and no cached verification data is available.',
+        req
+      )
+    );
   }
   }
 );
@@ -528,11 +618,7 @@ router.get(
       return res.status(400).json({ error: `limit must be an integer between 1 and ${MAX_PAGE_SIZE}` });
     }
 
-    try {
-      const args = [StellarSdk.Address.fromString(wallet).toScVal()];
-      const result = await simulateContract('verify_vaccination', args);
-      const [vaccinated, allRecords] = StellarSdk.scValToNative(result);
-
+    const buildPage = (allRecords, vaccinated) => {
       // Deterministic ordering: created_at DESC, then token_id DESC as tiebreaker.
       const sorted = [...allRecords].sort((a, b) => {
         const aTime = a.created_at ?? a.createdAt ?? 0;
@@ -554,7 +640,7 @@ router.get(
       const data = toApiRecords(sorted.slice(start, start + rawLimit));
       const hasMore = start + data.length < total;
 
-      res.json({
+      return {
         data,
         total,
         page: rawPage,
@@ -562,11 +648,46 @@ router.get(
         has_more: hasMore,
         next_page: hasMore ? rawPage + 1 : null,
         vaccinated: Boolean(vaccinated),
-      });
+      };
+    };
+
+    try {
+      const args = [StellarSdk.Address.fromString(wallet).toScVal()];
+      const result = await simulateContract('verify_vaccination', args);
+      const [vaccinated, allRecords] = StellarSdk.scValToNative(result);
+
+      cacheVaccinationRecords(wallet, { vaccinated: Boolean(vaccinated), records: allRecords });
+
+      res.json(
+        withFreshness(buildPage(allRecords, vaccinated), {
+          dataSource: 'live',
+          lastVerifiedAt: new Date().toISOString(),
+          degraded: false,
+        })
+      );
     } catch (err) {
       if (err instanceof SorobanTimeoutError) return sendRpcTimeout(res);
+
+      // RPC degraded: serve cached records explicitly tagged as cached/stale.
+      const cached = getCachedVaccinationRecords(wallet);
+      if (cached) {
+        return res.status(200).json(
+          withFreshness(buildPage(cached.records, cached.vaccinated), {
+            dataSource: cached.stale ? 'stale' : 'cached',
+            lastVerifiedAt: cached.lastVerifiedAt ?? null,
+            degraded: true,
+          })
+        );
+      }
+
       const errorMessage = resolveContractErrorMessage(err);
-      res.status(500).json({ error: errorMessage });
+      return res.status(503).json(
+        degradedErrorBody(
+          ERROR_CODES.RPC_DEGRADED,
+          'Stellar RPC is unreachable and no cached vaccination data is available.',
+          req
+        )
+      );
     }
   }
 );
@@ -574,3 +695,5 @@ router.get(
 module.exports = router;
 module.exports.ERROR_CODES = ERROR_CODES;
 module.exports.toStableErrorResponse = toStableErrorResponse;
+module.exports.degradedErrorBody = degradedErrorBody;
+module.exports.withFreshness = withFreshness;

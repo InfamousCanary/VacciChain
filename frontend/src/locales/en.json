@@ -111,7 +111,45 @@
       "notFound": "Not found",
       "revoked": "Revoked",
       "verifying": "Verifying"
+    },
+    "dataSource": {
+      "live": "Live verified",
+      "cached": "Cached",
+      "stale": "Stale",
+      "unavailable": "Unavailable"
+    },
+    "dataSourceLabel": "Data source: {{source}}",
+    "dataSourceDescription": {
+      "live": "Verified against the blockchain just now.",
+      "cached": "Served from cache. It may not reflect the latest on-chain state.",
+      "stale": "This data is out of date and may not reflect the latest on-chain state.",
+      "unavailable": "The blockchain could not be reached, so this status could not be verified."
     }
+  },
+  "degraded": {
+    "title": "Blockchain connection degraded",
+    "cachedTitle": "Showing cached data",
+    "cachedBody": "Stellar RPC or Horizon cannot be reached right now. The data shown was saved earlier and may not reflect the latest on-chain state.",
+    "staleTitle": "Showing stale data",
+    "staleBody": "This data is out of date because the blockchain could not be reached. Do not rely on it for verification until the connection is restored.",
+    "unavailableTitle": "Blockchain unavailable",
+    "unavailableBody": "Stellar RPC and Horizon cannot be reached. Read operations may show cached or stale data, and write operations are unavailable until the connection is restored.",
+    "readsUnavailable": "Live verification and record lookups are unavailable.",
+    "writesUnavailable": "Issuing, revoking, and consent updates are unavailable until the connection is restored.",
+    "lastVerified": "Last verified: {{timestamp}}",
+    "lastVerifiedUnknown": "Last verified: unknown",
+    "retry": "Retry connection",
+    "retrying": "Reconnecting…",
+    "dismiss": "Dismiss"
+  },
+  "writeUnconfirmed": {
+    "title": "Transaction not confirmed",
+    "body": "We could not verify this transaction on-chain. Do not assume it succeeded — it may still be pending or may have failed.",
+    "statusUnknown": "Status unverified",
+    "checkAgain": "Check status again",
+    "checking": "Checking status…",
+    "viewExplorer": "View on Stellar Explorer ↗",
+    "explorerUnavailable": "An explorer link will appear once a valid transaction ID is available."
   },
   "modal": {
     "title": "💉 Vaccination Record",

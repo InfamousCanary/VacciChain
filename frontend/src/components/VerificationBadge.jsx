@@ -15,8 +15,20 @@ const LoadingSpinner = () => (
   </svg>
 );
 
-export default function VerificationBadge({ status, vaccinated, recordCount = 0 }) {
+function formatLastVerified(lastVerifiedAt) {
+  if (!lastVerifiedAt) return null;
+  const date = lastVerifiedAt instanceof Date ? lastVerifiedAt : new Date(lastVerifiedAt);
+  if (Number.isNaN(date.getTime())) return null;
+  return date.toISOString();
+}
+
+export default function VerificationBadge({ status, vaccinated, recordCount = 0, freshness }) {
   const { t } = useTranslation();
+
+  const lastVerified = freshness ? formatLastVerified(freshness.lastVerifiedAt) : null;
+  const lastVerifiedSuffix = lastVerified
+    ? ` (${t('badge.lastVerifiedAt', { defaultValue: 'last verified {{time}}', time: lastVerified })})`
+    : '';
 
   const configs = {
     verified: {
@@ -24,6 +36,30 @@ export default function VerificationBadge({ status, vaccinated, recordCount = 0 
       label: t('badge.verified', { count: recordCount }),
       statusWord: t('badge.statusVerified', { defaultValue: 'Verified' }),
       icon: '✓',
+    },
+    'live-verified': {
+      bg: 'rgba(22, 163, 74, 0.1)', border: 'rgba(22, 163, 74, 0.2)', color: '#16a34a',
+      label: t('badge.liveVerified', { count: recordCount, defaultValue: 'Live verified' }),
+      statusWord: t('badge.statusLiveVerified', { defaultValue: 'Live verified' }),
+      icon: '✓',
+    },
+    cached: {
+      bg: 'rgba(202, 138, 4, 0.1)', border: 'rgba(202, 138, 4, 0.2)', color: '#a16207',
+      label: `${t('badge.cached', { defaultValue: 'Cached data' })}${lastVerifiedSuffix}`,
+      statusWord: t('badge.statusCached', { defaultValue: 'Cached' }),
+      icon: '◷',
+    },
+    stale: {
+      bg: 'rgba(234, 88, 12, 0.1)', border: 'rgba(234, 88, 12, 0.2)', color: '#c2410c',
+      label: `${t('badge.stale', { defaultValue: 'Stale data' })}${lastVerifiedSuffix}`,
+      statusWord: t('badge.statusStale', { defaultValue: 'Stale' }),
+      icon: '!',
+    },
+    degraded: {
+      bg: 'rgba(220, 38, 38, 0.1)', border: 'rgba(220, 38, 38, 0.2)', color: '#dc2626',
+      label: `${t('badge.degraded', { defaultValue: 'Unavailable — verification offline' })}${lastVerifiedSuffix}`,
+      statusWord: t('badge.statusDegraded', { defaultValue: 'Unavailable' }),
+      icon: '⚠',
     },
     'not-found': {
       bg: 'rgba(100, 116, 139, 0.1)', border: 'rgba(100, 116, 139, 0.2)', color: '#64748b',
@@ -49,6 +85,21 @@ export default function VerificationBadge({ status, vaccinated, recordCount = 0 
   if (!effectiveStatus && typeof vaccinated !== 'undefined') {
     effectiveStatus = vaccinated ? 'verified' : 'not-found';
   }
+
+  // Degraded-mode freshness overrides: cached/stale/unavailable data must never
+  // be presented with authoritative live-verification styling.
+  if (freshness) {
+    if (freshness.degraded) {
+      effectiveStatus = 'degraded';
+    } else if (freshness.dataSource === 'stale') {
+      effectiveStatus = 'stale';
+    } else if (freshness.dataSource === 'cache' || freshness.dataSource === 'cached') {
+      effectiveStatus = 'cached';
+    } else if (freshness.dataSource === 'live' && effectiveStatus === 'verified') {
+      effectiveStatus = 'live-verified';
+    }
+  }
+
   const config = configs[effectiveStatus] || configs['not-found'];
 
   // Accessible name always includes the explicit status word so the cue

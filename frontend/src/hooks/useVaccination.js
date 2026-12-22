@@ -23,6 +23,41 @@ export const TX_ERROR = {
   UNKNOWN: 'unknown',
 };
 
+// Freshness / data-source states surfaced to the UI so cached, stale and
+// authoritative live verification are never conflated.
+export const DATA_SOURCE = {
+  LIVE: 'live',
+  CACHED: 'cached',
+  STALE: 'stale',
+  UNAVAILABLE: 'unavailable',
+};
+
+// Write outcomes. A write is only ever reported as CONFIRMED once the backend
+// has verified the transaction on-chain.
+export const WRITE_STATUS = {
+  CONFIRMED: 'confirmed',
+  UNCONFIRMED: 'unconfirmed',
+  FAILED: 'failed',
+};
+
+const DEFAULT_FRESHNESS = {
+  dataSource: DATA_SOURCE.LIVE,
+  lastVerifiedAt: null,
+  degraded: false,
+};
+
+function normalizeFreshness(meta, fallbackSource) {
+  const source = meta && typeof meta.dataSource === 'string' ? meta.dataSource : fallbackSource;
+  const lastVerifiedAt = meta && meta.lastVerifiedAt != null ? meta.lastVerifiedAt : null;
+  const degraded = Boolean(
+    (meta && meta.degraded) ||
+    source === DATA_SOURCE.CACHED ||
+    source === DATA_SOURCE.STALE ||
+    source === DATA_SOURCE.UNAVAILABLE
+  );
+  return { dataSource: source, lastVerifiedAt, degraded };
+}
+
 const SUPPORT_PATH = {
   label: 'Contact support',
   url: 'mailto:support@example.com?subject=Transaction%20issue',
@@ -87,6 +122,7 @@ export function useVaccination(walletAddress) {
   const [pagination, setPagination] = useState({ total: 0, limit: PAGE_SIZE });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
+  const [freshness, setFreshness] = useState(DEFAULT_FRESHNESS);
   const abortRef = useRef(null);
   // Track the account the current records belong to so we never show stale data
   const recordsAccountRef = useRef(null);
@@ -108,9 +144,11 @@ export function useVaccination(walletAddress) {
       const list = Array.isArray(data.data) ? data.data : [];
       if (signal.aborted) return;
       const meta = { total: data.total ?? list.length, limit: data.limit ?? PAGE_SIZE };
-      cache.set(url, { records: list, ...meta, timestamp: Date.now() });
+      const nextFreshness = normalizeFreshness(data, DATA_SOURCE.LIVE);
+      cache.set(url, { records: list, ...meta, freshness: nextFreshness, timestamp: Date.now() });
       setRecords(list);
       setPagination(meta);
+      setFreshness(nextFreshness);
       // The history may have shrunk since the last request
       setPage((p) => Math.min(p, Math.max(1, Math.ceil(meta.total / meta.limit))));
       return list;
@@ -118,6 +156,7 @@ export function useVaccination(walletAddress) {
       if (e.name === 'AbortError') return;
       const msg = safeErrorMessage(e, 'Failed to fetch records.');
       setError(msg);
+      setFreshness({ dataSource: DATA_SOURCE.UNAVAILABLE, lastVerifiedAt: null, degraded: true });
       toastRef.current(msg, 'error');
       return null;
     } finally {
@@ -129,6 +168,7 @@ export function useVaccination(walletAddress) {
     setPage(1);
     setRecords([]);
     setPagination({ total: 0, limit: PAGE_SIZE });
+    setFreshness(DEFAULT_FRESHNESS);
   }, [walletAddress]);
 
   useEffect(() => {
@@ -138,6 +178,12 @@ export function useVaccination(walletAddress) {
     if (cached && Date.now() - cached.timestamp < CACHE_TTL) {
       setRecords(cached.records);
       setPagination({ total: cached.total, limit: cached.limit });
+      // Cached data is never presented as authoritative live verification.
+      setFreshness({
+        dataSource: DATA_SOURCE.CACHED,
+        lastVerifiedAt: cached.freshness?.lastVerifiedAt ?? cached.timestamp ?? null,
+        degraded: Boolean(cached.freshness?.degraded),
+      });
       setError(null);
       setLoading(false);
       return;
@@ -188,7 +234,6 @@ export function useVaccination(walletAddress) {
 
   const issueVaccination = useCallback(async (payload) => {
     setLoading(true);
-    let txHash = null;
     try {
       const res = await apiFetchRef.current(apiUrl('/v1/vaccination/issue'), {
         method: 'POST',
@@ -197,15 +242,40 @@ export function useVaccination(walletAddress) {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error);
+
+      // A write is only confirmed once the backend reports on-chain verification.
+      const verified = data.verified === true || data.status === WRITE_STATUS.CONFIRMED;
+      if (!verified) {
+        const unconfirmed = buildResult(WRITE_STATUS.UNCONFIRMED, {
+          tokenId: data.tokenId ?? null,
+          transactionHash: data.transactionHash ?? null,
+          explorerUrl: data.transactionHash
+            ? `https://stellar.expert/explorer/testnet/tx/${data.transactionHash}`
+            : null,
+          error: 'Transaction submitted but not yet verified on-chain.',
+          retry: true,
+        });
+        toastRef.current(
+          'Transaction submitted but not yet verified on-chain. It is not confirmed.',
+          'warning'
+        );
+        announceRef.current('Transaction submitted but not yet verified on-chain.', 'warning');
+        return unconfirmed;
+      }
+
       const explorerUrl = `https://stellar.expert/explorer/testnet/tx/${data.transactionHash}`;
       toastRef.current(`Vaccination NFT minted! Token ID: ${data.tokenId} — View on Explorer: ${explorerUrl}`, 'success');
       announceRef.current(`Vaccination NFT minted. Token ID: ${data.tokenId}.`, 'success');
-      return data;
+      return buildResult(WRITE_STATUS.CONFIRMED, {
+        tokenId: data.tokenId ?? null,
+        transactionHash: data.transactionHash ?? null,
+        explorerUrl,
+      });
     } catch (e) {
       const msg = safeErrorMessage(e, 'Failed to issue vaccination.');
       toastRef.current(msg, 'error');
       announceRef.current(msg, 'error');
-      return null;
+      return buildResult(WRITE_STATUS.FAILED, { error: msg });
     } finally {
       setLoading(false);
     }
@@ -222,6 +292,20 @@ export function useVaccination(walletAddress) {
   }, []);
 
   const totalPages = Math.max(1, Math.ceil(pagination.total / pagination.limit));
+  const degraded = freshness.degraded;
 
-  return { page, setPage, total: pagination.total, totalPages, records, loading, error, refetch, issueVaccination, checkIssuerStatus };
+  return {
+    page,
+    setPage,
+    total: pagination.total,
+    totalPages,
+    records,
+    loading,
+    error,
+    freshness,
+    degraded,
+    refetch,
+    issueVaccination,
+    checkIssuerStatus,
+  };
 }

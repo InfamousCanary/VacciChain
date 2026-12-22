@@ -149,6 +149,32 @@ This guide documents common VacciChain setup and runtime errors, with exact symp
 - Cause: Trusted proxy configuration is missing or too permissive, so client identity is derived from untrusted forwarding headers.
 - Solution: Configure the trusted proxy list to match your actual load balancer/reverse proxy addresses and ensure the proxy sets the forwarding headers. Never trust forwarding headers from arbitrary clients. Verify limits return documented retry metadata (`Retry-After`) and test burst behavior behind the proxy.
 
+## Blockchain Outages and Degraded Mode
+
+### 21. UI shows `cached` or `stale` badges, or a degraded-mode banner
+
+- Symptom: The frontend displays a `cached` or `stale` badge on data, or a degraded-mode banner appears at the top of the app. Reads still render, but they are not marked as live-verified.
+- Cause: Stellar RPC or Horizon cannot be reached, so the backend serves the last known data instead of performing an authoritative live verification. `cached` means the data was recently fetched and is still within its freshness window; `stale` means the freshness window has expired and the data may no longer reflect on-chain state.
+- Solution: Treat `cached` data as a recent snapshot and `stale` data as potentially outdated. Check `GET /health/ready` to confirm whether the RPC/Horizon dependency is healthy, verify the configured RPC and Horizon endpoints, and retry once connectivity is restored. Do not make decisions that require authoritative state while data is `stale`.
+
+### 22. API returns `503` with `RPC_DEGRADED`
+
+- Symptom: Read or write requests fail with HTTP `503` and an error code of `RPC_DEGRADED`.
+- Cause: The backend cannot reach Stellar RPC or Horizon, so it refuses to present unverified data or accept writes it cannot submit. This is intentional degraded-mode behavior.
+- Solution: Confirm the RPC/Horizon endpoints in backend configuration are correct and reachable, check `GET /health/ready` for the failing component, and retry the request after connectivity is restored. Cached reads may still be available through endpoints that explicitly serve cached data.
+
+### 23. API returns `TX_UNCONFIRMED` or a write never shows as confirmed
+
+- Symptom: A write request returns `TX_UNCONFIRMED`, or the UI keeps a transaction in a pending state instead of showing it as confirmed.
+- Cause: The transaction was submitted but confirmation polling timed out before the transaction status could be verified on-chain (for example, RPC became unreachable during polling, or the network did not include the transaction within the polling window).
+- Solution: Do not assume the write succeeded. Wait for connectivity to be restored and re-check the transaction status by its hash before retrying. Only treat a write as confirmed once the transaction status has been verified as successful on-chain; a submitted or pending transaction is never presented as confirmed.
+
+### 24. Which operations are unavailable during an outage
+
+- Reads: Authoritative live verification is unavailable while RPC/Horizon is unreachable. Endpoints that support it may return `cached` or `stale` data, clearly labeled as such; anything requiring live on-chain state returns `503 RPC_DEGRADED`.
+- Writes: New writes cannot be submitted and return `503 RPC_DEGRADED`. Writes already submitted but not yet verified return `TX_UNCONFIRMED` and must not be presented as confirmed.
+- Solution: Check `GET /health/ready`, verify RPC/Horizon endpoint configuration, and retry after connectivity is restored. Never assume an unconfirmed write succeeded.
+
 ## Quick Hints
 
 - Always run `npm install` in both `backend/` and `frontend/` after pulling updates.
@@ -157,3 +183,4 @@ This guide documents common VacciChain setup and runtime errors, with exact symp
 - If deployment still fails, check the exact error message before applying a generic fix.
 - Never delete or reinitialize an index database to clear an integrity error; restore from backup or run migrations instead.
 - When rate limits behave unexpectedly, check trusted proxy configuration before adjusting limit values.
+- During a blockchain outage, `cached`/`stale` badges and `503 RPC_DEGRADED`/`TX_UNCONFIRMED` responses are expected degraded-mode behavior; check `/health/ready` and never assume an unconfirmed write succeeded.
