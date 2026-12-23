@@ -95,6 +95,116 @@ describe('validateEnv', () => {
       );
     });
   });
+
+  describe('SSRF protections for URL configuration', () => {
+    it('accepts allowlisted https hosts for HORIZON_URL and SOROBAN_RPC_URL', () => {
+      expect(() =>
+        validateEnv({
+          ...valid,
+          HORIZON_URL: 'https://horizon-testnet.stellar.org',
+          SOROBAN_RPC_URL: 'https://soroban-testnet.stellar.org',
+        })
+      ).not.toThrow();
+    });
+
+    it('rejects non-allowlisted schemes', () => {
+      for (const bad of [
+        'http://horizon-testnet.stellar.org',
+        'ftp://horizon-testnet.stellar.org',
+        'file:///etc/passwd',
+        'gopher://horizon-testnet.stellar.org',
+      ]) {
+        expect(() => validateEnv({ ...valid, HORIZON_URL: bad })).toThrow('HORIZON_URL');
+      }
+    });
+
+    it('rejects hosts that are not on the allowlist', () => {
+      expect(() =>
+        validateEnv({ ...valid, HORIZON_URL: 'https://evil.example.com' })
+      ).toThrow('HORIZON_URL');
+      expect(() =>
+        validateEnv({ ...valid, SOROBAN_RPC_URL: 'https://attacker.invalid' })
+      ).toThrow('SOROBAN_RPC_URL');
+    });
+
+    it('rejects credentials embedded in URLs', () => {
+      expect(() =>
+        validateEnv({
+          ...valid,
+          HORIZON_URL: 'https://user:pass@horizon-testnet.stellar.org',
+        })
+      ).toThrow('HORIZON_URL');
+    });
+
+    it('rejects private, loopback, link-local and metadata address ranges', () => {
+      const forbidden = [
+        'https://127.0.0.1',
+        'https://10.0.0.5',
+        'https://172.16.0.1',
+        'https://192.168.1.10',
+        'https://169.254.169.254',
+        'https://[::1]',
+        'https://[fe80::1]',
+        'https://[fd00::1]',
+        'https://0.0.0.0',
+      ];
+      for (const url of forbidden) {
+        expect(() => validateEnv({ ...valid, HORIZON_URL: url })).toThrow('HORIZON_URL');
+      }
+    });
+
+    it('rejects localhost and metadata hostnames', () => {
+      for (const url of [
+        'https://localhost',
+        'https://metadata.google.internal',
+        'https://metadata',
+      ]) {
+        expect(() => validateEnv({ ...valid, HORIZON_URL: url })).toThrow('HORIZON_URL');
+      }
+    });
+
+    it('rejects URLs that resolve to private addresses via DNS rebinding', () => {
+      const { validateUrl } = require('../src/config');
+      const resolve = jest.fn().mockResolvedValue(['169.254.169.254']);
+      expect(() =>
+        validateUrl('https://horizon-testnet.stellar.org', {
+          allowedHosts: ['horizon-testnet.stellar.org'],
+          resolve,
+        })
+      ).toThrow(/private|link-local|forbidden/i);
+      expect(resolve).toHaveBeenCalled();
+    });
+
+    it('accepts URLs whose resolved addresses are public', () => {
+      const { validateUrl } = require('../src/config');
+      const resolve = jest.fn().mockResolvedValue(['93.184.216.34']);
+      expect(() =>
+        validateUrl('https://horizon-testnet.stellar.org', {
+          allowedHosts: ['horizon-testnet.stellar.org'],
+          resolve,
+        })
+      ).not.toThrow();
+    });
+
+    it('rejects redirects to non-allowlisted or private targets', () => {
+      const { validateRedirect } = require('../src/config');
+      expect(() =>
+        validateRedirect('https://horizon-testnet.stellar.org', {
+          allowedHosts: ['horizon-testnet.stellar.org'],
+        })
+      ).not.toThrow();
+      expect(() =>
+        validateRedirect('https://169.254.169.254/latest/meta-data', {
+          allowedHosts: ['horizon-testnet.stellar.org'],
+        })
+      ).toThrow();
+      expect(() =>
+        validateRedirect('http://horizon-testnet.stellar.org', {
+          allowedHosts: ['horizon-testnet.stellar.org'],
+        })
+      ).toThrow();
+    });
+  });
 });
 
 describe('validateConfig', () => {

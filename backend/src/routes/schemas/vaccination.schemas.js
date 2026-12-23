@@ -3,6 +3,76 @@ const crypto = require('crypto');
 const { issueRequestV1 } = require('../../schemas/vaccinationRecord');
 
 /**
+ * Text-field validation helpers (Backlog #193).
+ *
+ * Sanitization policy for vaccination data:
+ *   - Validation rejects unsafe input instead of silently mutating it, so
+ *     stored vaccination data always matches what the issuer submitted.
+ *   - Legitimate Unicode text (accented letters, CJK, Cyrillic, emoji, etc.)
+ *     is accepted verbatim; only surrounding whitespace is trimmed.
+ *   - Control characters (C0/C1, DEL) and markup payloads (HTML tags, script
+ *     or event-handler syntax) are rejected at the validation boundary.
+ *   - Output encoding is the responsibility of the rendering layer, not of
+ *     these schemas.
+ */
+
+// C0 controls (excluding \t \n \r), DEL, and C1 controls.
+const CONTROL_CHARS_REGEX = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/;
+
+// Markup payload detection: HTML/XML tags, script/style blocks, or inline
+// event-handler / javascript: style attributes. Deliberately conservative so
+// legitimate names such as "O'Brien" or "Pfizer-BioNTech (Comirnaty)" pass.
+const MARKUP_PAYLOAD_REGEX =
+  /<\s*\/?\s*[a-zA-Z!?][^>]*>|<\s*script\b|<\s*style\b|\bon[a-z]+\s*=|javascript\s*:/i;
+
+/**
+ * Returns true when the value contains characters that are unsafe for
+ * storage in free-text vaccination fields (control characters or markup).
+ */
+function containsUnsafeText(value) {
+  if (typeof value !== 'string') return false;
+  return CONTROL_CHARS_REGEX.test(value) || MARKUP_PAYLOAD_REGEX.test(value);
+}
+
+/**
+ * Build a validated free-text schema for a named field.
+ * Trims surrounding whitespace only; rejects control characters and markup
+ * payloads instead of stripping them.
+ */
+function safeTextSchema(fieldName, { min = 1, max = 256, description } = {}) {
+  let schema = z
+    .string()
+    .min(min, `${fieldName} is required`)
+    .max(max, `${fieldName} must not exceed ${max} characters`)
+    .transform((val) => val.trim())
+    .superRefine((val, ctx) => {
+      if (val.length < min) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `${fieldName} is required`,
+        });
+        return;
+      }
+      if (CONTROL_CHARS_REGEX.test(val)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `${fieldName} must not contain control characters`,
+        });
+      }
+      if (MARKUP_PAYLOAD_REGEX.test(val)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `${fieldName} must not contain markup or script payloads`,
+        });
+      }
+    });
+  if (description) {
+    schema = schema.describe(description);
+  }
+  return schema;
+}
+
+/**
  * Validation schemas for vaccination routes.
  * Co-located with vaccination.js for easy maintenance.
  *
@@ -197,12 +267,35 @@ const issueSchema = z.object({
   patient_address: z.string()
     .min(1, 'patient_address is required')
     .transform((val) => val.trim())
+    .superRefine((val, ctx) => {
+      if (val.length === 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'patient_address is required',
+        });
+        return;
+      }
+      if (CONTROL_CHARS_REGEX.test(val)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'patient_address must not contain control characters',
+        });
+      }
+      if (MARKUP_PAYLOAD_REGEX.test(val)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'patient_address must not contain markup or script payloads',
+        });
+      }
+    })
     .describe('Stellar address of patient (trimmed; part of duplicate key)'),
-  vaccine_name: z.string()
-    .min(1, 'vaccine_name is required')
-    .max(256, 'vaccine_name must not exceed 256 characters')
-    .transform((val) => val.trim().toLowerCase())
-    .describe('Name of the vaccine (trimmed and lowercased; part of duplicate key)'),
+  vaccine_name: safeTextSchema('vaccine_name', {
+    max: 256,
+    description:
+      'Name of the vaccine (trimmed and lowercased; part of duplicate key). ' +
+      'Unicode is preserved; control characters and markup payloads are rejected.',
+  })
+    .transform((val) => val.toLowerCase()),
   date_administered: dateOnlySchema
     .describe(
       'Date-only value (YYYY-MM-DD) of when the vaccine was administered. ' +
@@ -399,6 +492,10 @@ module.exports = {
   dateOnlySchema,
   normalizeDate,
   isoUtcTimestampSchema,
+  safeTextSchema,
+  containsUnsafeText,
+  CONTROL_CHARS_REGEX,
+  MARKUP_PAYLOAD_REGEX,
   paginationQuerySchema,
   idempotencyKeySchema,
   parsePaginationQuery,

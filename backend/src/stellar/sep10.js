@@ -16,6 +16,82 @@ const NETWORK_PASSPHRASE =
 const server = stellarClient.getHorizonServer();
 
 /**
+ * Resolve the SEP-10 server signing keypair(s).
+ *
+ * Rotation procedure (zero-downtime, no undocumented steps):
+ *   1. Generate a new server keypair and add its secret to
+ *      `SEP10_SERVER_KEY_NEXT` (or the `SEP10_SERVER_KEYS` list) while the
+ *      current `SEP10_SERVER_KEY` stays in place.
+ *   2. Deploy. New challenges are signed with the *primary* key, but
+ *      verification accepts signatures from every configured key, so
+ *      challenges issued before the deploy still verify.
+ *   3. After the challenge TTL (5 minutes) has elapsed, promote the new key
+ *      to `SEP10_SERVER_KEY` and remove the old one from the list.
+ *
+ * Emergency revocation: remove the compromised secret from every configured
+ * key slot and redeploy (or restart) — verification immediately stops
+ * accepting signatures made with it, and any outstanding challenge signed by
+ * it is rejected. See docs/operations/secret-rotation.md.
+ *
+ * Secret material is never included in error messages or logs; only the
+ * public key is ever surfaced.
+ */
+function getServerKeypairs() {
+  const secrets = [];
+
+  const primary = config.SEP10_SERVER_KEY;
+  if (primary) secrets.push(primary);
+
+  const extra = config.SEP10_SERVER_KEYS;
+  if (Array.isArray(extra)) {
+    for (const s of extra) {
+      if (s) secrets.push(s);
+    }
+  } else if (typeof extra === 'string' && extra.trim()) {
+    for (const s of extra.split(',')) {
+      const trimmed = s.trim();
+      if (trimmed) secrets.push(trimmed);
+    }
+  }
+
+  const next = config.SEP10_SERVER_KEY_NEXT;
+  if (next) secrets.push(next);
+
+  if (secrets.length === 0) {
+    throw new Error('SEP-10 server key is not configured');
+  }
+
+  // De-duplicate while preserving order (primary first).
+  const seen = new Set();
+  const keypairs = [];
+  for (const secret of secrets) {
+    if (seen.has(secret)) continue;
+    seen.add(secret);
+    try {
+      keypairs.push(StellarSdk.Keypair.fromSecret(secret));
+    } catch {
+      // Never echo the secret value in the error.
+      throw new Error('SEP-10 server key configuration is invalid');
+    }
+  }
+  return keypairs;
+}
+
+/**
+ * The keypair used to sign newly issued challenges. Always the primary key.
+ */
+function getSigningKeypair() {
+  return getServerKeypairs()[0];
+}
+
+/**
+ * Public keys of every key currently accepted for verification. Safe to log.
+ */
+function getAcceptedServerPublicKeys() {
+  return getServerKeypairs().map((kp) => kp.publicKey());
+}
+
+/**
  * Build a SEP-10 challenge transaction.
  *
  * Spec compliance (SEP-10 v3.4.1):
@@ -35,7 +111,7 @@ const server = stellarClient.getHorizonServer();
  */
 async function buildChallenge(clientPublicKey, requestId) {
   const correlationId = requestId || getRequestId();
-  const serverKeypair = StellarSdk.Keypair.fromSecret(config.SEP10_SERVER_KEY);
+  const serverKeypair = getSigningKeypair();
 
   // SEP-10 requires sequence number 0. Use a synthetic account so the builder
   // does not fetch the real sequence from Horizon.
@@ -111,7 +187,7 @@ async function verifyChallenge(transactionXDR, nonce) {
     throw err;
   }
 
-  const serverKeypair = StellarSdk.Keypair.fromSecret(config.SEP10_SERVER_KEY);
+  const serverKeypairs = getServerKeypairs();
 
   // 2. Parse with the expected network passphrase (rejects wrong-network transactions)
   const tx = new StellarSdk.Transaction(transactionXDR, NETWORK_PASSPHRASE);
@@ -127,10 +203,20 @@ async function verifyChallenge(transactionXDR, nonce) {
     throw new Error('Challenge transaction has expired');
   }
 
-  // 4. Verify server signature
+  // 4. Verify server signature against any currently accepted server key.
+  //    Accepting multiple keys is what makes rotation zero-downtime: a
+  //    challenge signed by the previous key still verifies until it expires.
+  //    A revoked key is removed from configuration and is therefore rejected
+  //    immediately on the next deploy/restart.
   const txHash = tx.hash();
   const serverSigned = tx.signatures.some((sig) =>
-    serverKeypair.verify(txHash, sig.signature())
+    serverKeypairs.some((kp) => {
+      try {
+        return kp.verify(txHash, sig.signature());
+      } catch {
+        return false;
+      }
+    })
   );
   if (!serverSigned) throw new Error('Invalid server signature');
 
@@ -157,4 +243,11 @@ async function verifyChallenge(transactionXDR, nonce) {
   return clientPublicKey;
 }
 
-module.exports = { buildChallenge, verifyChallenge, NETWORK_PASSPHRASE };
+module.exports = {
+  buildChallenge,
+  verifyChallenge,
+  NETWORK_PASSPHRASE,
+  // Exposed for rotation drills and operational health checks. Only public
+  // keys are ever returned here — never secret material.
+  getAcceptedServerPublicKeys,
+};

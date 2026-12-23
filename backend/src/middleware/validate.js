@@ -35,7 +35,11 @@
  */
 const validate = (schema, source = 'body') => (req, res, next) => {
   try {
-    // parse and strip unknown fields
+    // Validate and normalize strictly according to the Zod schema. Unknown
+    // fields are stripped by the schema itself; no HTML stripping or other
+    // destructive sanitization is performed here so valid data (Unicode,
+    // legitimate names, etc.) reaches storage unchanged. Output encoding is
+    // applied at the rendering boundary instead.
     const validated = schema.parse(req[source]);
     req[source] = validated;
     next();
@@ -91,4 +95,72 @@ const validateQuery = (schema) => (req, res, next) => {
   }
 };
 
+/**
+ * URL validation middleware factory for webhook and provider URL fields.
+ *
+ * Validates that the named field in the request source is a URL that passes
+ * the SSRF-safe validator (allowlisted scheme/host, no private, loopback,
+ * link-local, or metadata address ranges). Returns a stable 400 error shape
+ * for forbidden schemes, hosts, and address ranges.
+ *
+ * @param {string} field - Name of the URL field to validate
+ * @param {Object} [options] - Validation options
+ * @param {string} [options.source='body'] - Which request property to validate
+ * @param {Function} [options.validateUrl] - SSRF-safe URL validator; defaults
+ *   to the shared validator from the URL safety module
+ *
+ * @returns {Function} Express middleware function
+ */
+const validateUrlField = (field, options = {}) => {
+  const { source = 'body', validateUrl } = options;
+  const validator = validateUrl || require('../utils/urlSafety').validateUrl;
+
+  return (req, res, next) => {
+    const container = req[source];
+    if (!container || typeof container !== 'object') {
+      return next();
+    }
+    const value = container[field];
+    if (value === undefined || value === null || value === '') {
+      return next();
+    }
+    if (typeof value !== 'string') {
+      return res.status(400).json(
+        buildValidationError({
+          issues: [
+            {
+              path: [field],
+              code: 'invalid_type',
+              message: `${field} must be a URL string`,
+            },
+          ],
+        })
+      );
+    }
+    const result = validator(value);
+    if (!result || result.ok !== true) {
+      const message =
+        (result && result.error) || `${field} is not an allowed URL`;
+      return res.status(400).json(
+        buildValidationError({
+          issues: [
+            {
+              path: [field],
+              code: 'custom',
+              message,
+            },
+          ],
+        })
+      );
+    }
+    // Store the normalized URL produced by the validator when available.
+    if (result.url) {
+      container[field] = result.url;
+    }
+    next();
+  };
+};
+
 module.exports = validate;
+module.exports.validateQuery = validateQuery;
+module.exports.validateUrlField = validateUrlField;

@@ -48,22 +48,14 @@ const SENSITIVE_KEY_PATTERNS = [
   'last_name',
   'fullname',
   'full_name',
-  // Vaccination record details
-  'vaccine',
-  'vaccination',
-  'immunization',
+  // Vaccination record details (only fields that identify a person or a
+  // specific record; generic clinical vocabulary such as "vaccine", "dose",
+  // "manufacturer" or "expiration" is legitimate audit data and must not be
+  // silently mutated by redaction).
   'lotnumber',
   'lot_number',
-  'lot',
-  'dose',
-  'dosage',
-  'manufacturer',
-  'administered',
   'administereddate',
   'administered_date',
-  'expiration',
-  'expiry',
-  'record',
   'medicalrecord',
   'medical_record',
   'diagnosis',
@@ -91,9 +83,11 @@ const STRING_PATTERNS = [
     regex: /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,
     replacement: REDACTED,
   },
-  // Phone numbers (loose match)
+  // Phone numbers (loose match). Anchored to a phone-like shape so that
+  // legitimate numeric audit data (lot numbers, timestamps, wallet amounts)
+  // is not corrupted.
   {
-    regex: /(?:\+?\d[\d\s().-]{7,}\d)/g,
+    regex: /(?:\+?\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)[\s.-]?)?\d{3,4}[\s.-]\d{3,4}(?:[\s.-]\d{2,4})?/g,
     replacement: REDACTED,
   },
 ];
@@ -237,6 +231,24 @@ export function redact(value, depth = 0, seen = new WeakSet()) {
 }
 
 /**
+ * Encode a redacted string for safe inclusion in HTML/text output contexts.
+ * Applied at the rendering boundary only; never mutates stored data.
+ * @param {string} value
+ * @returns {string}
+ */
+export function encodeForOutput(value) {
+  if (typeof value !== 'string') {
+    return value;
+  }
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+/**
  * Produce a redacted, JSON-safe string suitable for logging or transmission.
  * @param {*} value
  * @returns {string}
@@ -250,6 +262,17 @@ export function redactToString(value) {
 }
 
 /**
+ * Produce a redacted, output-encoded string for rendering diagnostics in a
+ * text/HTML context. Encoding happens here, at the boundary, so callers never
+ * need to mutate the underlying data.
+ * @param {*} value
+ * @returns {string}
+ */
+export function redactToEncodedString(value) {
+  return encodeForOutput(redactToString(value));
+}
+
+/**
  * Convenience wrapper that redacts arguments and forwards to console.
  * Use instead of console.* for diagnostics that may contain sensitive data.
  */
@@ -259,6 +282,15 @@ export const safeConsole = {
   warn: (...args) => console.warn(...args.map((a) => redact(a))),
   error: (...args) => console.error(...args.map((a) => redact(a))),
   debug: (...args) => console.debug(...args.map((a) => redact(a))),
+};
+
+/**
+ * Convenience wrapper for rendering diagnostics into a DOM/text boundary.
+ * Arguments are redacted and output-encoded; the original values are untouched.
+ */
+export const safeRender = {
+  text: (...args) => args.map((a) => redactToEncodedString(a)).join(' '),
+  html: (...args) => args.map((a) => redactToEncodedString(a)).join(' '),
 };
 
 export default redact;

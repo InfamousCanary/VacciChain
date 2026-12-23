@@ -20,6 +20,7 @@ const { getIndexerStatus, pauseIndexer, resumeIndexer, reconcileRange } = requir
 const validate = require('../middleware/validate');
 const { addIssuerSchema, createApiKeySchema, rotateJwtSchema, approveProposalSchema, purgeRetentionSchema } = require('./schemas/admin.schemas');
 const { runRetentionPurge, RETENTION_POLICIES } = require('../retention');
+const { validateOutboundUrl, SsrfError } = require('../security/ssrf');
 
 const router = express.Router();
 
@@ -572,6 +573,61 @@ router.get('/multisig/proposals/:id', adminAuthMiddleware, adminOnly, (req, res)
     status: proposal.status,
     expires_at: new Date(proposal.expiresAt).toISOString(),
   });
+});
+
+// ── Webhook / provider URL configuration ──────────────────────────────────────
+
+/**
+ * Validate a user-supplied outbound URL (webhook or provider endpoint) before
+ * it is persisted. Rejects non-allowlisted schemes/hosts and private,
+ * loopback, link-local or metadata targets (SSRF protection).
+ */
+function validateConfiguredUrl(rawUrl, kind) {
+  try {
+    return validateOutboundUrl(rawUrl, { kind });
+  } catch (err) {
+    if (err instanceof SsrfError) {
+      return { error: err.message, code: err.code };
+    }
+    throw err;
+  }
+}
+
+/**
+ * POST /admin/webhooks
+ * Body: { url: string, label?: string }
+ *
+ * Registers an outbound webhook target. The URL is validated against the SSRF
+ * allowlist before being stored; private/link-local/metadata targets are
+ * rejected unless explicitly permitted by configuration.
+ */
+router.post('/webhooks', adminAuthMiddleware, adminOnly, (req, res) => {
+  const { url, label } = req.body || {};
+  const result = validateConfiguredUrl(url, 'webhook');
+  if (result.error) {
+    audit({ actor: req.user.wallet, action: 'admin.webhook.create', result: 'failure', meta: { error: result.code } });
+    return res.status(400).json({ error: result.error, code: result.code });
+  }
+  audit({ actor: req.user.wallet, action: 'admin.webhook.create', result: 'success', meta: { host: result.host } });
+  res.status(201).json({ url: result.url, host: result.host, label: label || null, validated: true });
+});
+
+/**
+ * POST /admin/providers
+ * Body: { url: string, name?: string }
+ *
+ * Registers an outbound provider endpoint. Subject to the same SSRF URL
+ * validation as webhooks.
+ */
+router.post('/providers', adminAuthMiddleware, adminOnly, (req, res) => {
+  const { url, name } = req.body || {};
+  const result = validateConfiguredUrl(url, 'provider');
+  if (result.error) {
+    audit({ actor: req.user.wallet, action: 'admin.provider.create', result: 'failure', meta: { error: result.code } });
+    return res.status(400).json({ error: result.error, code: result.code });
+  }
+  audit({ actor: req.user.wallet, action: 'admin.provider.create', result: 'success', meta: { host: result.host } });
+  res.status(201).json({ url: result.url, host: result.host, name: name || null, validated: true });
 });
 
 // ── Retention & purge policies ────────────────────────────────────────────────

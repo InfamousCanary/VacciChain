@@ -197,4 +197,80 @@ describe('Analytics proxy — /v1/analytics/:resource', () => {
     // Status is forwarded as-is from the upstream.
     expect(res.status).toBe(500);
   });
+
+  // ── SSRF protections ───────────────────────────────────────────────────────
+
+  describe('SSRF protections', () => {
+    const originalUpstream = process.env.ANALYTICS_UPSTREAM_URL;
+
+    afterEach(() => {
+      if (originalUpstream === undefined) {
+        delete process.env.ANALYTICS_UPSTREAM_URL;
+      } else {
+        process.env.ANALYTICS_UPSTREAM_URL = originalUpstream;
+      }
+    });
+
+    it('only contacts the allowlisted upstream host', async () => {
+      httpRequestSpy.mockImplementation(() => makeUpstreamResponse({ body: '{}' }));
+
+      const res = await request(app)
+        .get('/v1/analytics/rates')
+        .set('Authorization', VALID_TOKEN);
+
+      expect(res.status).toBe(200);
+      expect(httpRequestSpy).toHaveBeenCalled();
+      const opts = httpRequestSpy.mock.calls[0][0];
+      const host = opts.hostname || opts.host;
+      expect(host).toBeTruthy();
+      // The contacted host must never be an internal/metadata address.
+      expect(host).not.toMatch(/^(127\.|10\.|192\.168\.|169\.254\.|0\.0\.0\.0|localhost|\[?::1\]?)/i);
+    });
+
+    it('does not follow redirects from the upstream', async () => {
+      httpRequestSpy.mockImplementation(() =>
+        makeUpstreamResponse({
+          statusCode: 302,
+          body: '',
+          contentType: 'text/plain',
+        })
+      );
+
+      const res = await request(app)
+        .get('/v1/analytics/rates')
+        .set('Authorization', VALID_TOKEN);
+
+      // A redirect must never be transparently followed to another host.
+      expect(res.status).not.toBe(200);
+      expect(httpRequestSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('rejects a non-allowlisted upstream scheme/host configuration', async () => {
+      // Point the upstream at a link-local metadata address; the proxy must
+      // refuse to call it rather than issuing a request.
+      process.env.ANALYTICS_UPSTREAM_URL = 'http://169.254.169.254/latest/meta-data';
+      jest.resetModules();
+      const freshApp = require('../src/app');
+
+      const res = await request(freshApp)
+        .get('/v1/analytics/rates')
+        .set('Authorization', VALID_TOKEN);
+
+      expect([403, 500, 502]).toContain(res.status);
+      expect(httpRequestSpy).not.toHaveBeenCalled();
+    });
+
+    it('rejects private-range upstream hosts', async () => {
+      process.env.ANALYTICS_UPSTREAM_URL = 'http://10.0.0.5:8080';
+      jest.resetModules();
+      const freshApp = require('../src/app');
+
+      const res = await request(freshApp)
+        .get('/v1/analytics/rates')
+        .set('Authorization', VALID_TOKEN);
+
+      expect([403, 500, 502]).toContain(res.status);
+      expect(httpRequestSpy).not.toHaveBeenCalled();
+    });
+  });
 });

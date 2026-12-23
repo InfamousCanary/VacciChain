@@ -196,9 +196,50 @@ module "vpc" {
   az_count = 2
 }
 
+# Secret rotation and emergency revocation wiring (backlog #196).
+# Staging mirrors production so rotation drills and compromise runbooks can be
+# exercised here first. Only secret *references* (ARNs / names) are passed
+# around; no secret values are stored in state, logs, or outputs.
+variable "secret_rotation_days" {
+  type        = number
+  default     = 30
+  description = "Maximum age (days) of a secret version before rotation is required."
+  validation {
+    condition     = var.secret_rotation_days >= 1 && var.secret_rotation_days <= 365
+    error_message = "secret_rotation_days must be between 1 and 365."
+  }
+}
+
+variable "secret_rotation_window_hours" {
+  type        = number
+  default     = 24
+  description = "Overlap window (hours) during which the previous secret version remains valid after rotation."
+  validation {
+    condition     = var.secret_rotation_window_hours >= 0 && var.secret_rotation_window_hours <= 168
+    error_message = "secret_rotation_window_hours must be between 0 and 168."
+  }
+}
+
+variable "secret_revocation_alarm_topic_arn" {
+  type        = string
+  default     = ""
+  description = "Optional SNS topic ARN notified when a secret is revoked or rotation fails. Leave empty to disable."
+  validation {
+    condition     = var.secret_revocation_alarm_topic_arn == "" || can(regex("^arn:aws:sns:[a-z0-9-]+:[0-9]{12}:[A-Za-z0-9_-]+$", var.secret_revocation_alarm_topic_arn))
+    error_message = "secret_revocation_alarm_topic_arn must be empty or a valid SNS topic ARN."
+  }
+}
+
 module "secrets" {
   source = "../../modules/secrets"
   name   = "vaccichain-${local.env}"
+
+  # Rotation and revocation controls shared with production.
+  rotation_days               = var.secret_rotation_days
+  rotation_window_hours       = var.secret_rotation_window_hours
+  revocation_alarm_topic_arn  = var.secret_revocation_alarm_topic_arn
+  enable_rotation             = true
+  enable_emergency_revocation = true
 }
 
 # Private service discovery namespace for internal service-to-service routing.
@@ -291,3 +332,19 @@ output "alb_dns_name" { value = module.ecs.alb_dns_name }
 output "persistence_mode" { value = var.persistence_mode }
 
 output "trust_proxy_hops" { value = var.trust_proxy_hops }
+
+# Secret rotation/revocation observability. Only non-sensitive metadata is
+# exported (ARNs, names, rotation settings) — never secret values.
+output "secret_rotation_days" { value = var.secret_rotation_days }
+
+output "secret_rotation_window_hours" { value = var.secret_rotation_window_hours }
+
+output "secret_arns" {
+  value       = module.secrets.secret_arns
+  description = "ARNs of managed secrets (references only, no values)."
+}
+
+output "secret_names" {
+  value       = module.secrets.secret_names
+  description = "Names of managed secrets (references only, no values)."
+}

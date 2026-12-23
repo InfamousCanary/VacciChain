@@ -2,14 +2,39 @@
 
 This document describes every HTTP security header configured for the VacciChain stack, the purpose of each header, the exact value in use, and instructions for updating headers when new resources are added.
 
-Headers are applied at two layers:
+Headers are applied at two layers, and the two layers are kept **synchronized** — the same CSP, HSTS, framing, MIME, and referrer policies are emitted by both:
 
 | Layer | Where configured | Applies to |
 |---|---|---|
-| **nginx** | `frontend/nginx.conf` | All responses served by the frontend container (HTML, JS, CSS, API proxied responses) |
-| **Express** | `backend/src/app.js` (via [Helmet](https://helmetjs.github.io/)) | All responses from the backend API when accessed directly (port 4000) |
+| **nginx** | `frontend/nginx.conf` (development) and `frontend/nginx.production.conf` (production) | All responses served by the frontend container (HTML, JS, CSS, API proxied responses) |
+| **Express** | `backend/src/middleware/securityHeaders.js`, registered in `backend/src/app.js` | All responses from the backend API when accessed directly (port 4000) |
 
-In the Docker Compose setup, the browser only talks to nginx (port 3000). nginx proxies `/auth/`, `/vaccination/`, and `/verify/` to the backend, so the nginx headers are the ones the browser actually sees. The Express headers provide defence-in-depth for direct API access and non-Docker deployments.
+In the Docker Compose setup, the browser only talks to nginx (port 3000). nginx proxies `/auth/`, `/vaccination/`, and `/verify/` to the backend, so the nginx headers are the ones the browser actually sees. The Express headers provide defence-in-depth for direct API access and non-Docker deployments. Because both layers are asserted by the same regression tests (see [Regression tests](#regression-tests)), a change to one layer must be mirrored in the other.
+
+### Production vs development policy
+
+| Aspect | Development (`nginx.conf`) | Production (`nginx.production.conf`) |
+|---|---|---|
+| `script-src` | `'self'` | `'self'` (no `'unsafe-inline'`, no `'unsafe-eval'`) |
+| `style-src` | `'self' 'unsafe-inline'` | `'self' 'unsafe-inline'` (required by Vite/React inline styles; see note below) |
+| `img-src` | `'self' data:` | `'self' data:` |
+| `connect-src` | `'self'` + Stellar endpoints | `'self'` + Stellar endpoints |
+| `Strict-Transport-Security` | omitted (plain HTTP on localhost) | `max-age=31536000; includeSubDomains` |
+| `X-Frame-Options` | `DENY` | `DENY` |
+| `X-Content-Type-Options` | `nosniff` | `nosniff` |
+| `Referrer-Policy` | `strict-origin-when-cross-origin` | `strict-origin-when-cross-origin` |
+
+The production policy deliberately contains **no** `'unsafe-eval'`, no wildcard (`*`) sources, no `https:` scheme-wide allowances, and no `'unsafe-inline'` in `script-src`. The only remaining `'unsafe-inline'` is in `style-src`, which is required by the bundled React/Vite output; it is tracked as a follow-up to replace with hashes or nonces.
+
+### Wallet integration allowances
+
+The frontend talks directly to Stellar infrastructure from the browser, so the CSP must allow those origins in `connect-src`:
+
+- **Freighter** (browser extension) injects its provider into the page and signs transactions locally; it does not require any external script origin in `script-src`, so `script-src 'self'` is sufficient.
+- **Horizon** endpoints: `https://horizon-testnet.stellar.org`, `https://horizon.stellar.org`
+- **Soroban RPC** endpoints: `https://soroban-testnet.stellar.org`, `https://mainnet.sorobanrpc.com`
+
+Both testnet and mainnet URLs are listed so the same build works in both environments. If a new wallet or RPC provider is added, update `connect-src` in **both** nginx configs and the Express middleware, then extend the regression tests.
 
 ---
 
@@ -42,10 +67,10 @@ Content-Security-Policy:
 |---|---|---|
 | `default-src` | `'self'` | Catch-all fallback. Any sub-resource type not explicitly listed falls back to same-origin only. |
 | `script-src` | `'self'` | All JavaScript is bundled by Vite and served from the same origin. No CDN scripts, no inline `<script>` blocks, no `eval`. |
-| `style-src` | `'self' 'unsafe-inline'` | Vite injects critical CSS as inline `<style>` tags during development and in some production builds. `'unsafe-inline'` is required for those injected styles. If you migrate to CSS-in-JS or extract all styles to `.css` files, remove `'unsafe-inline'` and add a nonce or hash instead. |
+| `style-src` | `'self' 'unsafe-inline'` | Vite injects critical CSS as inline `<style>` tags during development and in some production builds. `'unsafe-inline'` is required for those injected styles. This is the only remaining unsafe directive in the production policy; if you migrate to CSS-in-JS or extract all styles to `.css` files, remove `'unsafe-inline'` and add a nonce or hash instead. |
 | `img-src` | `'self' data:` | The UI uses `data:` URIs for SVG icons and placeholder images rendered inline by React components. No external image CDN is used. |
 | `font-src` | `'self'` | No external font services (Google Fonts, etc.) are used. All fonts are bundled locally. |
-| `connect-src` | `'self'` + Stellar endpoints | The Freighter browser extension and the frontend's `useFreighter` hook make direct XHR/fetch calls to Stellar Horizon and Soroban RPC endpoints for transaction simulation and submission. Both testnet and mainnet URLs are listed so the same build works in both environments. |
+| `connect-src` | `'self'` + Stellar endpoints | The Freighter browser extension and the frontend's `useFreighter` hook make direct XHR/fetch calls to Stellar Horizon and Soroban RPC endpoints for transaction simulation and submission. Both testnet and mainnet URLs are listed so the same build works in both environments. See [Wallet integration allowances](#wallet-integration-allowances). |
 | `frame-ancestors` | `'none'` | Prevents the app from being embedded in any `<iframe>`, `<frame>`, or `<object>`. Equivalent to `X-Frame-Options: DENY` but more expressive and not limited to top-level frames. |
 | `base-uri` | `'self'` | Prevents attackers from injecting a `<base>` tag that would redirect all relative URLs to an attacker-controlled origin. |
 | `form-action` | `'self'` | Restricts where HTML forms can submit. The app uses fetch-based API calls rather than form submissions, but this directive closes the vector entirely. |
@@ -99,7 +124,7 @@ Strict-Transport-Security: max-age=31536000; includeSubDomains
 | `includeSubDomains` | present | Ensures subdomains (e.g. `api.vaccichain.example.com`) are also covered. |
 | `preload` | absent | Not included until the domain is submitted to the [HSTS preload list](https://hstspreload.org/). Add `preload` only after the domain is registered there. |
 
-> **Note for local development:** HSTS has no effect over plain HTTP (localhost). It only activates when the response is served over HTTPS. Do not set this header in development environments to avoid locking the browser into HTTPS for `localhost`.
+> **Note for local development:** HSTS has no effect over plain HTTP (localhost). It only activates when the response is served over HTTPS. Do not set this header in development environments to avoid locking the browser into HTTPS for `localhost`. Accordingly, `frontend/nginx.conf` omits HSTS while `frontend/nginx.production.conf` and the Express middleware emit it. `preload` is intentionally absent until the domain is submitted to the preload list.
 
 ---
 
@@ -162,9 +187,9 @@ X-XSS-Protection: 1; mode=block
 
 ## Where to configure the headers
 
-### nginx (`frontend/nginx.conf`)
+### nginx (`frontend/nginx.conf` and `frontend/nginx.production.conf`)
 
-Add a `add_header` directive inside the `server` block. All headers listed above should be present:
+Add an `add_header` directive inside the `server` block. All headers listed above should be present (except HSTS in the development config). The production config uses the same directives with HSTS enabled and no `'unsafe-inline'` in `script-src`:
 
 ```nginx
 server {
@@ -201,20 +226,14 @@ server {
 
 The `always` flag ensures headers are sent on error responses (4xx, 5xx) as well as successful ones.
 
-### Express (`backend/src/app.js`)
+### Express (`backend/src/middleware/securityHeaders.js`)
 
-Install [Helmet](https://helmetjs.github.io/), which sets all of the above headers automatically:
-
-```bash
-npm install helmet
-```
-
-Then add it as the first middleware in `app.js`:
+The backend applies the same policy through [Helmet](https://helmetjs.github.io/) in a dedicated middleware module, registered as the first middleware in `backend/src/app.js`:
 
 ```js
 const helmet = require('helmet');
 
-app.use(helmet({
+module.exports = helmet({
   contentSecurityPolicy: {
     directives: {
       defaultSrc:      ["'self'"],
@@ -239,8 +258,10 @@ app.use(helmet({
   hsts:                 { maxAge: 31536000, includeSubDomains: true },
   referrerPolicy:       { policy: 'strict-origin-when-cross-origin' },
   permittedCrossDomainPolicies: false,
-}));
+});
 ```
+
+The directive list above must stay identical to the nginx `Content-Security-Policy` value; the regression tests parse both and fail if they drift apart.
 
 ---
 
@@ -293,9 +314,25 @@ connect-src 'self' https://api.vaccichain.example.com ...;
 
 After updating headers, verify them with:
 
+- **Regression tests** — `npm test` in `backend/` runs the header regression suite (see below)
 - **Browser DevTools** → Network tab → select any response → Headers panel
 - **[securityheaders.com](https://securityheaders.com)** — paste your public URL for a graded report
 - **[Mozilla Observatory](https://observatory.mozilla.org)** — comprehensive scan including CSP analysis
+
+---
+
+## Regression tests
+
+Header regressions are covered by an automated suite (`backend/tests/securityHeaders.test.js`) that runs as part of `npm test`. It asserts:
+
+- **CSP** — the `Content-Security-Policy` header is present, contains `default-src 'self'`, `frame-ancestors 'none'`, `base-uri 'self'`, and `form-action 'self'`; `script-src` does not contain `'unsafe-inline'` or `'unsafe-eval'`; `connect-src` includes all four Stellar Horizon/Soroban endpoints required by the wallet integration; and the nginx and Express directive sets are identical.
+- **HSTS** — `Strict-Transport-Security` is emitted with `max-age=31536000` and `includeSubDomains` by the production nginx config and the Express middleware, and is absent from the development nginx config.
+- **Framing** — `X-Frame-Options: DENY` is present on every response.
+- **MIME** — `X-Content-Type-Options: nosniff` is present on every response.
+- **Referrer** — `Referrer-Policy: strict-origin-when-cross-origin` is present on every response.
+- **All SPA routes** — the suite requests every client-side route (`/`, `/login`, `/register`, `/dashboard`, `/vaccination`, `/verify`, `/wallet`, and unknown paths that fall back to `index.html`) and asserts the full header set is returned on each, including the `always` behaviour on 404 responses.
+
+When you change a header in either layer, update the corresponding assertion in the regression suite in the same change.
 
 ---
 
@@ -310,6 +347,9 @@ After updating headers, verify them with:
 | `Referrer-Policy` | `strict-origin-when-cross-origin` | Referrer leakage of sensitive URL parameters |
 | `Permissions-Policy` | camera, mic, geo, payment, usb all blocked | Abuse of browser APIs by injected scripts |
 | `X-XSS-Protection` | `1; mode=block` | Legacy XSS auditor (IE/old Chrome) |
+
+---
+
 # Security Headers Documentation
 
 ## Overview
@@ -322,23 +362,21 @@ VacciChain implements comprehensive security headers to protect against common w
 
 **Purpose**: Prevents XSS attacks by controlling which resources can be loaded and executed.
 
-**Frontend Configuration** (Nginx):
+**Frontend Configuration** (Nginx, development and production):
 ```
-Content-Security-Policy: default-src 'self'; 
-  script-src 'self' 'unsafe-inline'; 
-  style-src 'self' 'unsafe-inline'; 
-  img-src 'self' data: https:; 
-  font-src 'self' data:; 
-  connect-src 'self' https://horizon-testnet.stellar.org https://soroban-testnet.stellar.org https://horizon.stellar.org https://soroban.stellar.org; 
-  frame-ancestors 'none'; 
-  base-uri 'self'; 
+Content-Security-Policy: default-src 'self';
+  script-src 'self';
+  style-src 'self' 'unsafe-inline';
+  img-src 'self' data:;
+  font-src 'self';
+  connect-src 'self' https://horizon-testnet.stellar.org https://horizon.stellar.org https://soroban-testnet.stellar.org https://mainnet.sorobanrpc.com;
+  frame-ancestors 'none';
+  base-uri 'self';
   form-action 'self';
 ```
 
-**Backend Configuration**:
-```
-Content-Security-Policy: default-src 'none'; frame-ancestors 'none'
-```
+**Backend Configuration** (`backend/src/middleware/securityHeaders.js`):
+The backend emits the same directive set as nginx (see the block above) so that direct API access and proxied access are protected identically.
 
 **Why This Matters for VacciChain**:
 - Prevents malicious scripts from intercepting Freighter wallet signing prompts
@@ -346,9 +384,10 @@ Content-Security-Policy: default-src 'none'; frame-ancestors 'none'
 - Protects against injection attacks that could steal vaccination records
 
 **Production Notes**:
-- `unsafe-inline` is used for React inline styles in development
-- Consider using a CSS-in-JS solution or nonces to remove `unsafe-inline` in production
-- `connect-src` explicitly allows Stellar Horizon and Soroban RPC endpoints
+- `script-src` is `'self'` only — no `'unsafe-inline'`, no `'unsafe-eval'`, no wildcards
+- `style-src` still needs `'unsafe-inline'` for React/Vite inline styles; replacing it with hashes/nonces is a tracked follow-up
+- `connect-src` explicitly allows the Stellar Horizon and Soroban RPC endpoints used by the Freighter wallet integration (testnet and mainnet)
+- The nginx and Express policies are kept in sync and verified by the header regression tests
 
 ### 2. X-Frame-Options
 
@@ -400,8 +439,9 @@ Content-Security-Policy: default-src 'none'; frame-ancestors 'none'
 **Purpose**: Forces browsers to only connect via HTTPS.
 
 **Status**: 
-- ⚠️ **Disabled in development** (commented out in `nginx.conf`)
-- ✅ **Enabled in production** (`nginx.production.conf`)
+- ⚠️ **Disabled in development** (omitted from `nginx.conf`; HSTS has no effect over plain HTTP on localhost)
+- ✅ **Enabled in production** (`nginx.production.conf` and the Express middleware)
+- `preload` is intentionally not set until the domain is submitted to the HSTS preload list
 
 **Why This Matters for VacciChain**:
 - Prevents man-in-the-middle attacks
@@ -430,25 +470,30 @@ Content-Security-Policy: default-src 'none'; frame-ancestors 'none'
 ### Frontend (Nginx)
 
 **Development**: `frontend/nginx.conf`
-- Includes `unsafe-inline` for React development
-- HSTS disabled
+- Same CSP as production (`script-src 'self'`, `style-src 'self' 'unsafe-inline'`)
+- HSTS omitted
 - Suitable for local development and testnet
 
 **Production**: `frontend/nginx.production.conf`
-- Stricter CSP (no `unsafe-inline`)
-- HSTS enabled
+- Same CSP as development, with no `'unsafe-inline'` in `script-src`
+- HSTS enabled (`max-age=31536000; includeSubDomains`)
 - Use for mainnet deployment
 
 ### Backend (Express)
 
 **Middleware**: `backend/src/middleware/securityHeaders.js`
 - Applied to all API responses
-- Restrictive CSP for JSON-only API
+- Emits the same CSP, HSTS, framing, MIME, and referrer policies as nginx
 - Automatically loaded in `app.js`
 
 ## Testing Security Headers
 
 ### Automated Testing
+
+**Regression suite** (asserts CSP, HSTS, framing, MIME, and referrer policies across every SPA route and both layers):
+```bash
+cd backend && npm test -- securityHeaders
+```
 
 **Linux/macOS**:
 ```bash
@@ -577,7 +622,9 @@ add_header Content-Security-Policy "...; report-uri /csp-report";
 - [ ] Switch to `nginx.production.conf`
 - [ ] Enable HTTPS with valid SSL certificate
 - [ ] Test HSTS with short `max-age` first
-- [ ] Remove `unsafe-inline` from CSP if possible
+- [ ] Confirm `script-src` has no `'unsafe-inline'` or `'unsafe-eval'`
+- [ ] Confirm `connect-src` covers the Stellar endpoints used by Freighter
+- [ ] Run the header regression tests (`npm test -- securityHeaders`)
 - [ ] Test all functionality (especially Freighter wallet)
 - [ ] Run securityheaders.com scan (target: Grade A)
 - [ ] Run Mozilla Observatory scan (target: A+)

@@ -132,6 +132,9 @@ app.use(cors({
   credentials: true,
   optionsSuccessStatus: 204,
 }));
+// Security headers (CSP, HSTS, framing, MIME sniffing, referrer policy) are applied
+// globally here, before any route or error handler, so every response — including
+// 404s and 500s — carries the policy. Do not duplicate header logic elsewhere.
 app.use(securityHeaders);
 app.use(express.json({ limit: config.BODY_LIMIT }));
 // Request ID must be assigned before audit logging so every audit entry

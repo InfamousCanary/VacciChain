@@ -22,19 +22,20 @@ function securityHeaders(req, res, next) {
   // Control referrer information
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   
-  // Enable XSS protection for older browsers
-  res.setHeader('X-XSS-Protection', '1; mode=block');
-  
   // Content Security Policy for API responses
   // Restrictive since API only returns JSON
-  res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+  );
   
   // Permissions Policy - Disable all browser features for API
   res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=(), payment=(), usb=()');
   
-  // Note: HSTS (Strict-Transport-Security) should be set by reverse proxy/load balancer in production
-  // Uncomment below if backend is directly exposed with HTTPS:
-  // res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload');
+  // HSTS - only when the request arrived over HTTPS (directly or via a trusted proxy)
+  if (req.secure || req.headers['x-forwarded-proto'] === 'https') {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload');
+  }
   
   next();
 }
