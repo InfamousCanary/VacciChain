@@ -15,6 +15,149 @@ const {
   SorobanPermanentError,
 } = require('./client');
 
+/**
+ * Raised when a transaction was submitted to the network but its on-chain
+ * status could not be verified as SUCCESS within the polling window.
+ * Callers MUST NOT present such a write as confirmed; it is retryable in the
+ * sense that the outcome should be re-checked (by hash) rather than re-submitted.
+ */
+class SorobanTransactionUnconfirmedError extends SorobanTransactionError {
+  constructor(message, details = {}) {
+    super(message || 'Transaction submitted but confirmation could not be verified');
+    this.name = 'SorobanTransactionUnconfirmedError';
+    this.code = 'TX_UNCONFIRMED';
+    this.retryable = true;
+    this.unconfirmed = true;
+    this.hash = details.hash || null;
+    this.lastStatus = details.lastStatus || null;
+    this.pollAttempts = details.pollAttempts || 0;
+  }
+}
+
+/**
+ * Freshness / data-source descriptors. These MUST NOT be collapsed into a
+ * boolean: callers and UI need to distinguish authoritative live verification
+ * from cached or stale data, especially during blockchain outages.
+ */
+const DataSource = Object.freeze({
+  LIVE: 'live',
+  CACHED: 'cached',
+  STALE: 'stale',
+});
+
+// Connectivity tracking for RPC and Horizon. Kept in-process; health checks and
+// routes read this to decide degraded-mode messaging.
+const DEFAULT_STALE_AFTER_MS = Number(process.env.STELLAR_STALE_AFTER_MS || 60_000);
+const DEGRADED_FAILURE_THRESHOLD = Number(process.env.STELLAR_DEGRADED_FAILURES || 3);
+
+const connectivityState = {
+  rpc: {
+    lastSuccessAt: null,
+    lastFailureAt: null,
+    consecutiveFailures: 0,
+    lastError: null,
+  },
+  horizon: {
+    lastSuccessAt: null,
+    lastFailureAt: null,
+    consecutiveFailures: 0,
+    lastError: null,
+  },
+};
+
+function _serviceState(service) {
+  const key = service === 'horizon' ? 'horizon' : 'rpc';
+  return connectivityState[key];
+}
+
+function recordRpcSuccess(service = 'rpc') {
+  const state = _serviceState(service);
+  state.lastSuccessAt = Date.now();
+  state.consecutiveFailures = 0;
+  state.lastError = null;
+  return getConnectivityState();
+}
+
+function recordRpcFailure(error, service = 'rpc') {
+  const state = _serviceState(service);
+  state.lastFailureAt = Date.now();
+  state.consecutiveFailures += 1;
+  state.lastError = error && error.message ? error.message : String(error || 'unknown error');
+  return getConnectivityState();
+}
+
+function recordHorizonSuccess() {
+  return recordRpcSuccess('horizon');
+}
+
+function recordHorizonFailure(error) {
+  return recordRpcFailure(error, 'horizon');
+}
+
+function _isServiceDegraded(state, now) {
+  if (!state) return true;
+  if (state.consecutiveFailures >= DEGRADED_FAILURE_THRESHOLD) return true;
+  if (state.lastFailureAt && (!state.lastSuccessAt || state.lastFailureAt > state.lastSuccessAt)) {
+    return true;
+  }
+  if (state.lastSuccessAt && now - state.lastSuccessAt > DEFAULT_STALE_AFTER_MS) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Snapshot of RPC/Horizon reachability for health checks and degraded-mode UI.
+ */
+function getConnectivityState() {
+  const now = Date.now();
+  const rpcDegraded = _isServiceDegraded(connectivityState.rpc, now);
+  const horizonDegraded = _isServiceDegraded(connectivityState.horizon, now);
+  return {
+    rpc: { ...connectivityState.rpc, degraded: rpcDegraded },
+    horizon: { ...connectivityState.horizon, degraded: horizonDegraded },
+    degraded: rpcDegraded || horizonDegraded,
+    checkedAt: now,
+  };
+}
+
+/**
+ * Build a freshness descriptor for a read result.
+ * @param {Object} [options]
+ * @param {'live'|'cached'|'stale'} [options.dataSource]
+ * @param {number|null} [options.lastVerifiedAt]
+ */
+function buildFreshness(options = {}) {
+  const state = getConnectivityState();
+  const dataSource = options.dataSource || DataSource.LIVE;
+  const lastVerifiedAt = options.lastVerifiedAt != null
+    ? options.lastVerifiedAt
+    : (dataSource === DataSource.LIVE ? Date.now() : null);
+  return {
+    dataSource,
+    lastVerifiedAt,
+    degraded: state.degraded,
+  };
+}
+
+/**
+ * Wrap a cached read result with freshness metadata. If the underlying
+ * connectivity is degraded, cached data is reported as stale.
+ */
+function withFreshness(payload, options = {}) {
+  const state = getConnectivityState();
+  let dataSource = options.dataSource || DataSource.CACHED;
+  if (dataSource === DataSource.CACHED && state.degraded) {
+    dataSource = DataSource.STALE;
+  }
+  const freshness = buildFreshness({
+    dataSource,
+    lastVerifiedAt: options.lastVerifiedAt != null ? options.lastVerifiedAt : null,
+  });
+  return { ...payload, freshness };
+}
+=======
+
 const {
   SOROBAN_RPC_URL,
   STELLAR_NETWORK_PASSPHRASE: NETWORK_PASSPHRASE,
@@ -55,7 +198,14 @@ async function callOnce(fn, context) {
  * Only safe-to-retry operations should use this.
  */
 async function callRead(fn, context) {
-  return withRetry(fn, context, { idempotent: true });
+  try {
+    const result = await withRetry(fn, context, { idempotent: true });
+    recordRpcSuccess('rpc');
+    return result;
+  } catch (error) {
+    recordRpcFailure(error, 'rpc');
+    throw error;
+  }
 }
 
 /**
@@ -104,12 +254,23 @@ async function invokeContract(secretKey, method, args) {
     throw error;
   }
 
-  // Poll for result (read-only, safe to retry)
+  // Poll for result (read-only, safe to retry). A write is only reported as
+  // confirmed once the network reports SUCCESS for this hash.
   let result;
+  let pollAttempts = 0;
   for (let i = 0; i < 10; i++) {
     await new Promise((r) => setTimeout(r, 2000));
+    pollAttempts += 1;
     result = await callRead(() => rpc.getTransaction(response.hash), 'getTransaction');
     if (result.status !== 'NOT_FOUND') break;
+  }
+
+  if (!result || result.status === 'NOT_FOUND') {
+    // Submission was accepted but confirmation could not be verified in time.
+    throw new SorobanTransactionUnconfirmedError(
+      `Transaction ${response.hash} submitted but confirmation could not be verified within the polling window`,
+      { hash: response.hash, lastStatus: result ? result.status : 'NOT_FOUND', pollAttempts }
+    );
   }
 
   if (result.status !== 'SUCCESS') {
@@ -119,7 +280,13 @@ async function invokeContract(secretKey, method, args) {
     throw error;
   }
 
-  return { returnValue: result.returnValue, hash: response.hash, ledger: result.ledger };
+  return {
+    returnValue: result.returnValue,
+    hash: response.hash,
+    ledger: result.ledger,
+    confirmed: true,
+    freshness: buildFreshness({ dataSource: DataSource.LIVE }),
+  };
 }
 
 function toOptionalU32(value) {
@@ -153,11 +320,19 @@ async function mintVaccination(patient, vaccineName, dateAdministered, issuerSec
     ];
 
     const result = await invokeContract(issuerSecret, 'mint_vaccination', args, { requestId });
+    if (!result || result.confirmed !== true) {
+      throw new SorobanTransactionUnconfirmedError(
+        'Vaccination mint submitted but not confirmed on-chain',
+        { hash: result && result.hash }
+      );
+    }
     const tokenId = StellarSdk.scValToNative(result.returnValue);
     return {
       tokenId,
       hash: result.hash,
       ledger: result.ledger,
+      confirmed: true,
+      freshness: result.freshness || buildFreshness({ dataSource: DataSource.LIVE }),
     };
   } catch (error) {
     if (error instanceof SorobanError) throw error;
@@ -201,6 +376,7 @@ async function verifyVaccination(wallet, options = {}) {
         status: VerificationStatus.ABSENT,
         vaccinated: false,
         records: [],
+        freshness: buildFreshness({ dataSource: DataSource.LIVE }),
       };
     }
 
@@ -222,6 +398,7 @@ async function verifyVaccination(wallet, options = {}) {
       status,
       vaccinated: status === VerificationStatus.VALID,
       records: recordList,
+      freshness: buildFreshness({ dataSource: DataSource.LIVE }),
     };
   } catch (error) {
     // Any RPC/simulation failure means data is unavailable — never positive.
@@ -235,9 +412,11 @@ async function verifyVaccination(wallet, options = {}) {
       vaccinated: false,
       records: [],
       error: error.message,
+      freshness: buildFreshness({ dataSource: DataSource.STALE, lastVerifiedAt: null }),
     };
   }
 }
+>>>>>>>
 
 /**
  * Read-only contract call (no signing needed).
@@ -272,6 +451,18 @@ async function simulateContract(method, args) {
   }
 
   return sim.result?.retval;
+}
+
+/**
+ * Read-only contract call that returns both the raw value and a freshness
+ * descriptor, so routes can distinguish live verification from cached data.
+ */
+async function simulateContractWithFreshness(method, args, options = {}) {
+  const value = await simulateContract(method, args, options);
+  return {
+    value,
+    freshness: buildFreshness({ dataSource: DataSource.LIVE }),
+  };
 }
 
 /**
@@ -418,9 +609,19 @@ module.exports = {
   sendRpcTimeout,
   classifyError,
   VerificationStatus,
+  DataSource,
+  getConnectivityState,
+  recordRpcSuccess,
+  recordRpcFailure,
+  recordHorizonSuccess,
+  recordHorizonFailure,
+  buildFreshness,
+  withFreshness,
+  simulateContractWithFreshness,
   SorobanError,
   SorobanRpcError,
   SorobanTransactionError,
+  SorobanTransactionUnconfirmedError,
   SorobanSimulationError,
   SorobanTimeoutError,
   SorobanTransientError,

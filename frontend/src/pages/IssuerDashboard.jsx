@@ -87,7 +87,7 @@ const SUPPORT_URL = 'https://github.com/Stellar-Vaccination/Stellar-Vaccination/
 export default function IssuerDashboard() {
   const { t } = useTranslation();
   const { publicKey, role, connect, networkMismatch, expectedNetwork, walletNetwork } = useAuth();
-  const { issueVaccination, checkIssuerStatus, loading } = useVaccination();
+  const { issueVaccination, checkIssuerStatus, loading, degraded, degradedReason } = useVaccination();
 
   useDocumentTitle('Issue Vaccination — VacciChain');
 
@@ -111,6 +111,7 @@ export default function IssuerDashboard() {
   const [isAuthorized, setIsAuthorized] = useState(null);
   const [authStatus, setAuthStatus] = useState('idle');
   const [authError, setAuthError] = useState(null);
+  const [unconfirmedResult, setUnconfirmedResult] = useState(null);
 
   const validate = (f) => {
     const errors = {};
@@ -161,6 +162,9 @@ export default function IssuerDashboard() {
     setError(null);
     setSuccess(null);
     setMintResult(null);
+    setUnconfirmedResult(null);
+    setTxState(null);
+    setTxError(null);
     setConfirming(false);
     setIsAuthorized(null);
     setAuthError(null);
@@ -208,7 +212,7 @@ export default function IssuerDashboard() {
 
   const handleSubmit = (e) => {
     e.preventDefault();
-    if (isSubmitting || loading || !isAuthorized) return;
+    if (isSubmitting || loading || !isAuthorized || degraded) return;
     if (errors.dose_number || errors.dose_series) return;
     if (!isValid) {
       setTouched({ patient_address: true, vaccine_name: true, date_administered: true });
@@ -223,17 +227,30 @@ export default function IssuerDashboard() {
   };
 
   const handleConfirmMint = async () => {
-    if (isSubmitting || !pendingMint) return;
+    if (isSubmitting || !pendingMint || degraded) return;
     setIsSubmitting(true);
     setError(null);
+    setMintResult(null);
+    setUnconfirmedResult(null);
+    setTxState(null);
+    setTxError(null);
     try {
       const result = await issueVaccination(pendingMint);
-      if (result) {
+      if (!result) {
+        setError(t('issuer.mintFailed', 'Mint failed. Please try again.'));
+        return;
+      }
+      // Only present a success state when the backend has verified the
+      // transaction on-chain. Anything else is surfaced as unconfirmed so the
+      // issuer never assumes the mint succeeded.
+      const verified = result.verified === true || result.status === 'confirmed';
+      if (verified) {
         setMintResult(result);
         setForm(EMPTY_FORM);
-        sessionStorage.removeItem(FORM_KEY);
+        clearDraft();
       } else {
-        setError(t('issuer.mintFailed', 'Mint failed. Please try again.'));
+        setUnconfirmedResult(result);
+        setTxState('pending');
       }
     } catch (err) {
       setError(err?.message || t('issuer.mintFailed', 'Mint failed. Please try again.'));
@@ -241,6 +258,15 @@ export default function IssuerDashboard() {
       setIsSubmitting(false);
       setConfirming(false);
       setPendingMint(null);
+    }
+  };
+
+  const handleRetry = () => {
+    setTxState(null);
+    setTxError(null);
+    setUnconfirmedResult(null);
+    if (pendingMint) {
+      setConfirming(true);
     }
   };
 
@@ -264,6 +290,14 @@ export default function IssuerDashboard() {
             <RoleBadge role="issuer" />
           </div>
         </div>
+        {degraded && (
+          <div style={styles.warning} role="alert" data-testid="degraded-banner">
+            <strong>{t('issuer.degraded.title', 'Blockchain connectivity degraded')}</strong>
+            <p style={{ margin: '0.25rem 0 0' }}>
+              {degradedReason || t('issuer.degraded.body', 'Stellar RPC or Horizon cannot be reached. Issuing new vaccinations is unavailable until connectivity is restored.')}
+            </p>
+          </div>
+        )}
         {isAuthorized === null ? (
           <p style={{ color: '#94a3b8' }}>Checking authorization status...</p>
         ) : (
@@ -307,12 +341,16 @@ export default function IssuerDashboard() {
           </div>
         ))}
         <button
-          style={isAuthorized && !isSubmitting ? styles.btn : styles.btnDisabled}
+          style={isAuthorized && !isSubmitting && !degraded ? styles.btn : styles.btnDisabled}
           type="submit"
-          disabled={loading || isSubmitting || !isAuthorized}
-          aria-disabled={loading || isSubmitting || !isAuthorized}
+          disabled={loading || isSubmitting || !isAuthorized || degraded}
+          aria-disabled={loading || isSubmitting || !isAuthorized || degraded}
         >
-          {loading || isSubmitting ? 'Minting…' : 'Issue Vaccination NFT'}
+          {degraded
+            ? t('issuer.degraded.actionUnavailable', 'Issuing unavailable — blockchain unreachable')
+            : loading || isSubmitting
+              ? 'Minting…'
+              : 'Issue Vaccination NFT'}
         </button>
       </form>
       <ConfirmMintDialog
@@ -350,6 +388,29 @@ export default function IssuerDashboard() {
             })()}
           </div>
         )}
+        {unconfirmedResult && (
+          <div
+            role="alert"
+            data-testid="unconfirmed-result"
+            style={{ marginTop: '1rem', padding: '0.75rem 1rem', background: '#78350f', borderRadius: 8, color: '#fde68a' }}
+          >
+            <p>⚠️ {t('issuer.lifecycle.unconfirmed', 'Unconfirmed — do not assume success')}</p>
+            <p style={{ fontSize: '0.85rem', marginTop: '0.25rem' }}>
+              {t(
+                'issuer.lifecycle.unconfirmedBody',
+                'The transaction could not be verified on-chain yet. It may still be pending or may have failed. Do not treat this vaccination as issued until verification succeeds.',
+              )}
+            </p>
+            {unconfirmedResult.transactionHash && (
+              <p style={{ fontSize: '0.85rem', marginTop: '0.25rem' }}>
+                Transaction: {unconfirmedResult.transactionHash}
+              </p>
+            )}
+            <button type="button" style={{ ...styles.btn, marginTop: '0.5rem' }} onClick={handleRetry}>
+              {t('issuer.lifecycle.retry', 'Retry')}
+            </button>
+          </div>
+        )}
         {txState === 'failed' && (
           <div style={{ marginTop: '1rem', padding: '0.75rem 1rem', background: '#7f1d1d', borderRadius: 8, color: '#fecaca' }}>
             <p>⚠️ {t('issuer.lifecycle.failed')}</p>
@@ -378,25 +439,7 @@ export default function IssuerDashboard() {
             </div>
           </div>
         )}
-        <div aria-live="polite" aria-atomic="true">
-          {mintResult && (
-            <div style={{ marginTop: '1rem', padding: '0.75rem 1rem', background: '#0f172a', borderRadius: 8, color: '#4ade80' }}>
-              <p>✅ Vaccination NFT minted!</p>
-              <p style={{ fontSize: '0.85rem', color: '#94a3b8', marginTop: '0.25rem', display: 'flex', alignItems: 'center' }}>
-                Token ID: {mintResult.tokenId}
-                <CopyButton text={String(mintResult.tokenId)} label="token ID" />
-              </p>
-              <a
-                href={`https://stellar.expert/explorer/testnet/tx/${mintResult.transactionHash}`}
-                target="_blank"
-                rel="noopener noreferrer"
-                style={{ fontSize: '0.85rem', color: '#0ea5e9' }}
-              >
-                View on Stellar Explorer ↗
-              </a>
-            </div>
-          )}
-        </div>
+
       </div>
     </RoleGuard>
   );

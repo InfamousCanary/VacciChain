@@ -11,18 +11,80 @@ let lastProbeError = null;
 let probeSuccessCount = 0;
 let probeFailureCount = 0;
 let dbInitialized = false;
+let lastSuccessfulRpcAt = null;
+
+/**
+ * Lazily resolve the soroban connectivity layer. The module may not exist in
+ * every deployment (or during early boot), so failures are tolerated and
+ * treated as "no connectivity information available".
+ */
+function getConnectivitySnapshot() {
+  try {
+    // eslint-disable-next-line global-require
+    const connectivity = require('./stellar/connectivity');
+    if (connectivity && typeof connectivity.getConnectivityStatus === 'function') {
+      return connectivity.getConnectivityStatus() || null;
+    }
+  } catch (error) {
+    // Connectivity layer unavailable; fall back to probe-derived state.
+  }
+  return null;
+}
+
+/**
+ * Summarize the data source / freshness for the current process so that UI
+ * and API consumers can distinguish cached, stale, and live-verified data.
+ */
+function getDataSourceSummary(connectivity) {
+  const rpcReachable = connectivity && typeof connectivity.rpcReachable === 'boolean'
+    ? connectivity.rpcReachable
+    : sorobanHealthy;
+  const horizonReachable = connectivity && typeof connectivity.horizonReachable === 'boolean'
+    ? connectivity.horizonReachable
+    : sorobanHealthy;
+  const degraded = !rpcReachable || !horizonReachable;
+
+  let dataSource;
+  if (!degraded) {
+    dataSource = 'live';
+  } else if (connectivity && connectivity.dataSource) {
+    dataSource = connectivity.dataSource;
+  } else {
+    dataSource = 'cached';
+  }
+
+  const freshness = degraded ? 'stale' : 'fresh';
+
+  return {
+    degraded,
+    dataSource,
+    freshness,
+    rpcReachable,
+    horizonReachable,
+    lastSuccessfulRpcAt: lastSuccessfulRpcAt ? lastSuccessfulRpcAt.toISOString() : null,
+    lastSuccessfulRpcTimestamp: lastSuccessfulRpcAt ? lastSuccessfulRpcAt.getTime() : null,
+  };
+}
 
 function getHealthStatus() {
-  const status = sorobanHealthy ? 'ok' : 'degraded';
   const dbIntegrity = getDatabaseIntegrityStatus();
+  const connectivity = getConnectivitySnapshot();
+  const summary = getDataSourceSummary(connectivity);
   return {
-    status: 'ok',
+    status: summary.degraded ? 'degraded' : 'ok',
+    degraded: summary.degraded,
+    dataSource: summary.dataSource,
+    freshness: summary.freshness,
     uptime: Number(process.uptime().toFixed(3)),
     database: dbIntegrity.status,
     soroban: {
       healthy: sorobanHealthy,
+      rpcReachable: summary.rpcReachable,
+      horizonReachable: summary.horizonReachable,
       lastProbeAt: lastProbeAt ? lastProbeAt.toISOString() : null,
       lastProbeTimestamp: lastProbeAt ? lastProbeAt.getTime() : null,
+      lastSuccessfulRpcAt: summary.lastSuccessfulRpcAt,
+      lastSuccessfulRpcTimestamp: summary.lastSuccessfulRpcTimestamp,
       lastProbeDurationMs,
       lastProbeError,
       probeSuccessCount,
@@ -35,6 +97,8 @@ function getHealthMetrics() {
   // Structured metrics suitable for scraping by a metrics collector.
   // Exposes gauges for probe success/failure and last probe timestamp,
   // plus counters that support latency and error-rate SLIs.
+  const connectivity = getConnectivitySnapshot();
+  const summary = getDataSourceSummary(connectivity);
   return {
     timestamp: new Date().toISOString(),
     gauges: {
@@ -43,6 +107,12 @@ function getHealthMetrics() {
         ? Number((lastProbeAt.getTime() / 1000).toFixed(3))
         : 0,
       soroban_probe_last_duration_ms: lastProbeDurationMs === null ? 0 : lastProbeDurationMs,
+      degraded_mode: summary.degraded ? 1 : 0,
+      soroban_rpc_reachable: summary.rpcReachable ? 1 : 0,
+      horizon_reachable: summary.horizonReachable ? 1 : 0,
+      soroban_last_successful_rpc_timestamp_seconds: lastSuccessfulRpcAt
+        ? Number((lastSuccessfulRpcAt.getTime() / 1000).toFixed(3))
+        : 0,
     },
     counters: {
       soroban_probe_success_total: probeSuccessCount,
@@ -61,20 +131,28 @@ function redactProbeError(error) {
 }
 
 function getReadinessStatus() {
-  const ready = databaseHealthy && sorobanHealthy;
+  const connectivity = getConnectivitySnapshot();
+  const summary = getDataSourceSummary(connectivity);
+  const ready = databaseHealthy && sorobanHealthy && !summary.degraded;
   return {
     status: ready ? 'ok' : 'degraded',
     ready,
+    degraded: summary.degraded,
+    dataSource: summary.dataSource,
+    freshness: summary.freshness,
     dependencies: {
       database: databaseHealthy,
-      sorobanRpc: sorobanHealthy,
+      sorobanRpc: summary.rpcReachable,
+      horizon: summary.horizonReachable,
     },
     checks: {
       db: dbInitialized ? 'ok' : 'unavailable',
       soroban: sorobanHealthy ? 'ok' : 'unavailable',
+      horizon: summary.horizonReachable ? 'ok' : 'unavailable',
     },
     uptime: Number(process.uptime().toFixed(3)),
     lastProbeAt: lastProbeAt ? lastProbeAt.toISOString() : null,
+    lastSuccessfulRpcAt: summary.lastSuccessfulRpcAt,
   };
 }
 
@@ -92,6 +170,7 @@ async function probeSorobanHealth() {
     await getRpcServer().getHealth();
     sorobanHealthy = true;
     lastProbeError = null;
+    lastSuccessfulRpcAt = new Date();
     probeSuccessCount += 1;
   } catch (error) {
     sorobanHealthy = false;
@@ -151,6 +230,9 @@ function startHealthProbe() {
 function setSorobanHealthy(value) {
   sorobanHealthy = value;
   lastProbeAt = new Date();
+  if (value) {
+    lastSuccessfulRpcAt = lastProbeAt;
+  }
 }
 
 function setDatabaseHealthy(value) {
@@ -166,10 +248,11 @@ module.exports = {
   getHealthStatus,
   getHealthMetrics,
   getReadinessStatus,
-  getHealthStatus,
+  getDataSourceSummary,
   startHealthProbe,
   setSorobanHealthy,
   setDatabaseHealthy,
   setDbInitialized,
   _getLastProbeAt: () => lastProbeAt,
+  _getLastSuccessfulRpcAt: () => lastSuccessfulRpcAt,
 };

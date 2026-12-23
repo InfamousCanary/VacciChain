@@ -33,6 +33,39 @@
     "retry": "Réessayer",
     "retrying": "Nouvelle tentative…"
   },
+  "degraded": {
+    "badge": {
+      "live": "Vérifié en direct",
+      "liveDescription": "Confirmé par une vérification en direct auprès du réseau Stellar.",
+      "cached": "Données en cache",
+      "cachedDescription": "Affichées depuis le cache local ; non revérifiées auprès du réseau.",
+      "stale": "Données obsolètes",
+      "staleDescription": "Dernière vérification réussie il y a un certain temps ; peuvent ne plus être à jour.",
+      "unavailable": "Indisponible",
+      "unavailableDescription": "Impossible de joindre le réseau Stellar ; aucune donnée n'a pu être chargée."
+    },
+    "banner": {
+      "cachedTitle": "Affichage de données en cache",
+      "cached": "Le réseau Stellar est actuellement injoignable. Les données affichées proviennent du cache local et ne sont pas vérifiées en direct.",
+      "staleTitle": "Affichage de données obsolètes",
+      "stale": "Le réseau Stellar est actuellement injoignable. Les données affichées datent de la dernière vérification réussie et peuvent ne plus être à jour.",
+      "unavailableTitle": "Réseau Stellar injoignable",
+      "unavailable": "Impossible de joindre Stellar RPC ou Horizon. La lecture et l'écriture sont indisponibles pour le moment.",
+      "readUnavailable": "La lecture des dossiers de vaccination est indisponible tant que le réseau n'est pas rétabli.",
+      "writeUnavailable": "L'émission et la mise à jour du consentement sont indisponibles tant que le réseau n'est pas rétabli.",
+      "lastVerified": "Dernière vérification : {{timestamp}}",
+      "lastVerifiedUnknown": "Dernière vérification : inconnue",
+      "retry": "Réessayer la connexion au réseau",
+      "retrying": "Nouvelle tentative de connexion…"
+    },
+    "write": {
+      "unconfirmedTitle": "Transaction non confirmée",
+      "unconfirmed": "Votre transaction a été soumise, mais son statut n'a pas encore été vérifié sur le réseau. Ne la considérez pas comme confirmée avant la vérification.",
+      "verificationUnavailable": "Impossible de vérifier le statut de la transaction : le réseau Stellar est injoignable. Le résultat est inconnu — ne supposez pas que la transaction a réussi.",
+      "checkStatus": "Vérifier le statut de la transaction",
+      "checkingStatus": "Vérification du statut…"
+    }
+  },
   "nav": {
     "home": "Accueil",
     "myRecords": "Mes dossiers",
@@ -205,14 +238,26 @@
       "verifying": "Vérification en cours",
       "verifyingDescription": "Le statut de ce dossier est en cours de vérification.",
       "unknown": "Inconnu",
-      "unknownDescription": "Le statut de ce dossier n'a pas pu être déterminé."
+      "unknownDescription": "Le statut de ce dossier n'a pas pu être déterminé.",
+      "liveVerified": "Vérifié en direct",
+      "liveVerifiedDescription": "Ce dossier a été vérifié en direct auprès du réseau Stellar.",
+      "cached": "Données en cache",
+      "cachedDescription": "Ce dossier provient du cache local et n'a pas été revérifié auprès du réseau.",
+      "stale": "Données obsolètes",
+      "staleDescription": "Ce dossier date de la dernière vérification réussie et peut ne plus être à jour.",
+      "unavailable": "Indisponible",
+      "unavailableDescription": "Le réseau Stellar est injoignable ; le statut de ce dossier n'a pas pu être vérifié."
     },
     "ariaLabel": {
       "valid": "Statut : Valide. Ce dossier est valide et vérifié.",
       "revoked": "Statut : Révoqué. Ce certificat a été révoqué et n'est plus valide.",
       "notFound": "Statut : Introuvable. Aucun dossier n'a été trouvé pour cette adresse.",
       "verifying": "Statut : Vérification en cours. Le statut de ce dossier est en cours de vérification.",
-      "unknown": "Statut : Inconnu. Le statut de ce dossier n'a pas pu être déterminé."
+      "unknown": "Statut : Inconnu. Le statut de ce dossier n'a pas pu être déterminé.",
+      "liveVerified": "Statut : Vérifié en direct. Ce dossier a été vérifié en direct auprès du réseau Stellar.",
+      "cached": "Statut : Données en cache. Ce dossier provient du cache local et n'a pas été revérifié auprès du réseau.",
+      "stale": "Statut : Données obsolètes. Ce dossier date de la dernière vérification réussie et peut ne plus être à jour.",
+      "unavailable": "Statut : Indisponible. Le réseau Stellar est injoignable ; le statut de ce dossier n'a pas pu être vérifié."
     }
   },
   "modal": {

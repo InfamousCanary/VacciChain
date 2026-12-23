@@ -53,6 +53,38 @@ function safeErrorMessage(e) {
   return GENERIC_ERROR;
 }
 
+// Freshness metadata returned by the verification API. `live` means the result
+// was confirmed against Stellar RPC/Horizon during this request; `cached` and
+// `stale` mean the blockchain could not be reached and the data may be outdated.
+const DATA_SOURCE_COPY = {
+  live: 'Live verification: confirmed against the Stellar network just now.',
+  cached: 'Cached data: the Stellar network could not be reached, so this result may be outdated.',
+  stale: 'Stale data: the Stellar network could not be reached and this result may be outdated.',
+};
+
+function normalizeDataSource(data) {
+  const source = data && typeof data.data_source === 'string' ? data.data_source.toLowerCase() : '';
+  if (source === 'live' || source === 'cached' || source === 'stale') return source;
+  // Fall back to the explicit freshness flag when data_source is absent.
+  if (data && data.fresh === true) return 'live';
+  if (data && data.fresh === false) return 'stale';
+  return 'live';
+}
+
+function formatTimestamp(value) {
+  if (!value) return null;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  return date.toLocaleString();
+}
+
+const bannerStyles = {
+  base: { marginTop: '1rem', padding: '0.75rem 1rem', borderRadius: 8, border: '1px solid', fontSize: '0.9rem' },
+  degraded: { background: 'rgba(245, 158, 11, 0.12)', borderColor: '#f59e0b', color: 'var(--text)' },
+  unavailable: { background: 'rgba(248, 113, 113, 0.12)', borderColor: '#f87171', color: 'var(--text)' },
+  live: { background: 'rgba(34, 197, 94, 0.12)', borderColor: '#22c55e', color: 'var(--text)' },
+};
+
 export default function VerifyPage() {
   const { t } = useTranslation();
   const toast = useToast();
@@ -63,6 +95,7 @@ export default function VerifyPage() {
   const [resultWallet, setResultWallet] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
+  const [unavailable, setUnavailable] = useState(false);
   const [lastAddress, setLastAddress] = useState('');
 
   const verify = async (address) => {
@@ -72,10 +105,19 @@ export default function VerifyPage() {
     setResult(null);
     setResultWallet(null);
     setError(null);
+    setUnavailable(false);
     setLastAddress(trimmed);
     try {
       const res = await fetch(`/v1/verify/${trimmed}`);
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 503 || data.degraded === true || data.status === 'unavailable') {
+        if (requestId !== requestIdRef.current) return;
+        setUnavailable(true);
+        const message = 'Verification is temporarily unavailable because the Stellar network cannot be reached. Please try again shortly.';
+        toast(message, 'error');
+        announce(message, 'error');
+        return;
+      }
       if (!res.ok) throw new Error(data.error);
       if (requestId !== requestIdRef.current) return;
       setResult(data);
@@ -103,6 +145,7 @@ export default function VerifyPage() {
       setResult(null);
       setResultWallet(null);
       setError(null);
+      setUnavailable(false);
       setLoading(false);
       return;
     }
@@ -111,6 +154,7 @@ export default function VerifyPage() {
       setResult(null);
       setResultWallet(null);
       setError(null);
+      setUnavailable(false);
       setLoading(false);
       return;
     }
@@ -127,6 +171,7 @@ export default function VerifyPage() {
     setResult(null);
     setResultWallet(null);
     setError(null);
+    setUnavailable(false);
     setLoading(false);
     const trimmed = value.trim();
     if (trimmed) {
@@ -145,6 +190,7 @@ export default function VerifyPage() {
       setResult(null);
       setResultWallet(null);
       setError(null);
+      setUnavailable(false);
       setLoading(false);
       return;
     }
@@ -157,6 +203,9 @@ export default function VerifyPage() {
   };
 
   const showResult = result && resultWallet && resultWallet === urlWallet;
+  const dataSource = result ? normalizeDataSource(result) : null;
+  const isDegraded = dataSource === 'cached' || dataSource === 'stale';
+  const lastVerifiedAt = result ? formatTimestamp(result.last_verified_at || result.lastVerifiedAt) : null;
 
   return (
     <div className="page-container page-section content-medium" style={{ ...pageContainerNarrow, ...styles.page }}>
@@ -192,6 +241,22 @@ export default function VerifyPage() {
             Checking vaccination status…
           </p>
         )}
+        {unavailable && (
+          <div style={{ ...bannerStyles.base, ...bannerStyles.unavailable, marginTop: '1rem' }} role="alert">
+            <p style={{ margin: 0 }}>
+              Verification is temporarily unavailable: the Stellar network (RPC/Horizon) cannot be reached, so
+              vaccination status cannot be verified right now. No result is shown until live verification succeeds.
+            </p>
+            <button
+              type="button"
+              style={styles.btn}
+              onClick={handleRetry}
+              disabled={loading || !lastAddress}
+            >
+              Retry
+            </button>
+          </div>
+        )}
         {error && (
           <div style={{ marginTop: '1rem' }} role="alert">
             <p style={{ color: '#f87171' }}>Error: {error}</p>
@@ -207,12 +272,29 @@ export default function VerifyPage() {
         )}
       </div>
 
-      {!loading && !error && result && (
+      {!loading && !error && !unavailable && result && (
         <div style={{ marginTop: '1.5rem' }} aria-live="polite">
+          {isDegraded && (
+            <div style={{ ...bannerStyles.base, ...bannerStyles.degraded }} role="status">
+              <p style={{ margin: 0 }}>{DATA_SOURCE_COPY[dataSource]}</p>
+              {lastVerifiedAt && (
+                <p style={{ margin: '0.25rem 0 0', fontSize: '0.85rem' }}>
+                  Last verified: {lastVerifiedAt}
+                </p>
+              )}
+            </div>
+          )}
+          {dataSource === 'live' && (
+            <div style={{ ...bannerStyles.base, ...bannerStyles.live }} role="status">
+              <p style={{ margin: 0 }}>{DATA_SOURCE_COPY.live}</p>
+            </div>
+          )}
           <VerificationBadge
             status={deriveStatus(result)}
             vaccinated={result.vaccinated}
             recordCount={result.record_count}
+            dataSource={dataSource}
+            lastVerifiedAt={lastVerifiedAt}
           />
           <p style={{ color: '#64748b', fontSize: '0.85rem', marginTop: '1rem', wordBreak: 'break-all', display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '0.25rem' }}>
             Wallet: {resultWallet}

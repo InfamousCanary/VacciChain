@@ -15,6 +15,69 @@ const router = express.Router();
 const verifyCache = new Map();
 const CACHE_TTL = 60 * 1000; // 60 seconds
 
+/**
+ * Freshness / data-source semantics (Backlog 246):
+ * - live:    the response reflects an authoritative on-chain verification
+ *            performed during this request.
+ * - cached:  the response was served from the in-memory cache and is within
+ *            CACHE_TTL; it is a recent but non-authoritative snapshot.
+ * - stale:   the response was served from the cache after its TTL expired
+ *            because the RPC/Horizon could not be reached (degraded mode).
+ * - unavailable: no data could be produced; the RPC/Horizon is unreachable.
+ */
+const DATA_SOURCE = Object.freeze({
+  LIVE: 'live',
+  CACHED: 'cached',
+  STALE: 'stale',
+  UNAVAILABLE: 'unavailable',
+});
+
+/**
+ * Stable error codes surfaced to clients so UI can render outage messaging
+ * without parsing free-form error strings.
+ */
+const OUTAGE_ERROR_CODE = Object.freeze({
+  RPC_UNAVAILABLE: 'RPC_UNAVAILABLE',
+  RPC_TIMEOUT: 'RPC_TIMEOUT',
+  CONTRACT_QUERY_FAILED: 'CONTRACT_QUERY_FAILED',
+});
+
+function outageErrorCode(err) {
+  if (err instanceof SorobanTimeoutError || err?.code === 'SOROBAN_TIMEOUT') {
+    return OUTAGE_ERROR_CODE.RPC_TIMEOUT;
+  }
+  if (isUnavailableError(err)) return OUTAGE_ERROR_CODE.RPC_UNAVAILABLE;
+  return OUTAGE_ERROR_CODE.CONTRACT_QUERY_FAILED;
+}
+
+/**
+ * Build the freshness metadata block included in every verification response.
+ * `degraded` is true whenever the response is not an authoritative live result.
+ */
+function buildFreshness({ dataSource, lastVerifiedAt = null, degraded = false, errorCode = null }) {
+  return {
+    dataSource,
+    lastVerifiedAt: lastVerifiedAt ? new Date(lastVerifiedAt).toISOString() : null,
+    degraded: Boolean(degraded),
+    errorCode,
+  };
+}
+
+/**
+ * Human-readable messaging describing which operations are unavailable while
+ * Stellar RPC/Horizon is unreachable. Read operations may still be served from
+ * cache (marked stale); write operations cannot be confirmed.
+ */
+function degradedModeMessage(errorCode) {
+  return {
+    code: errorCode,
+    summary: 'Blockchain verification is temporarily unavailable.',
+    reads: 'Cached vaccination records may still be shown, but they are not live-verified.',
+    writes: 'New records, revocations, and other writes cannot be confirmed until connectivity is restored.',
+  };
+}
+=======
+
 // Maximum number of records returned in a single verification response.
 // Histories longer than this are truncated; clients can page through the
 // remainder using the `limit` and `offset` query parameters.
@@ -287,6 +350,7 @@ router.get(
     // Trusted client identity resolved by the rate limiter (respects trust proxy config).
     const ip = req.rateLimitClientId || req.ip || req.socket?.remoteAddress || 'unknown';
 
+    const pagination = parsePagination(req.query);
     const now = Date.now();
     const cached = verifyCache.get(wallet);
     if (cached && (now - cached.timestamp < CACHE_TTL)) {
@@ -296,7 +360,12 @@ router.get(
         status: cached.status,
         verified: cached.status === VERIFY_STATUS.VALID,
         records,
-        meta
+        meta,
+        freshness: buildFreshness({
+          dataSource: DATA_SOURCE.CACHED,
+          lastVerifiedAt: cached.timestamp,
+          degraded: false,
+        }),
       });
     }
 
@@ -308,7 +377,7 @@ router.get(
       verifyCache.set(wallet, {
         status,
         vaccinated,
-        records: activeRecords,
+        records,
         timestamp: now
       });
 
@@ -326,7 +395,12 @@ router.get(
         status,
         verified: status === VERIFY_STATUS.VALID,
         records: page,
-        meta
+        meta,
+        freshness: buildFreshness({
+          dataSource: DATA_SOURCE.LIVE,
+          lastVerifiedAt: now,
+          degraded: false,
+        }),
       });
     } catch (err) {
       const errorMessage = resolveContractErrorMessage(err);
@@ -335,11 +409,45 @@ router.get(
       // An RPC/contract failure is "unavailable" — never a positive verification
       // result, and never a negative determination either.
       const unavailable = isUnavailableError(err);
+      const errorCode = outageErrorCode(err);
+
+      // Degraded mode: if we hold a cached snapshot, serve it explicitly marked
+      // as stale (never as live) so clients can distinguish it from an
+      // authoritative verification.
+      if (cached) {
+        const { records, meta } = paginateRecords(cached.records, pagination);
+        return res.status(unavailable ? 503 : 500).json({
+          wallet,
+          status: VERIFY_STATUS.UNAVAILABLE,
+          verified: false,
+          records,
+          meta,
+          error: errorMessage,
+          errorCode,
+          degradedMode: degradedModeMessage(errorCode),
+          freshness: buildFreshness({
+            dataSource: DATA_SOURCE.STALE,
+            lastVerifiedAt: cached.timestamp,
+            degraded: true,
+            errorCode,
+          }),
+          requestId: req.id,
+        });
+      }
+
       res.status(unavailable ? 503 : 500).json({
         wallet,
         status: VERIFY_STATUS.UNAVAILABLE,
         verified: false,
         error: errorMessage,
+        errorCode,
+        degradedMode: degradedModeMessage(errorCode),
+        freshness: buildFreshness({
+          dataSource: DATA_SOURCE.UNAVAILABLE,
+          lastVerifiedAt: null,
+          degraded: true,
+          errorCode,
+        }),
         requestId: req.id
       });
     }
@@ -596,7 +704,12 @@ router.get(
         verified: cached.status === VERIFY_STATUS.VALID,
         record_count: records.length,
         records,
-        meta
+        meta,
+        freshness: buildFreshness({
+          dataSource: DATA_SOURCE.CACHED,
+          lastVerifiedAt: cached.timestamp,
+          degraded: false,
+        }),
       });
     }
 
@@ -608,7 +721,7 @@ router.get(
       verifyCache.set(wallet, {
         status,
         vaccinated,
-        records: activeRecords,
+        records,
         timestamp: now
       });
 
@@ -628,7 +741,12 @@ router.get(
         verified: status === VERIFY_STATUS.VALID,
         record_count: page.length,
         records: page,
-        meta
+        meta,
+        freshness: buildFreshness({
+          dataSource: DATA_SOURCE.LIVE,
+          lastVerifiedAt: now,
+          degraded: false,
+        }),
       });
     } catch (err) {
       const errorMessage = resolveContractErrorMessage(err);
@@ -637,11 +755,47 @@ router.get(
       // An RPC/contract failure is "unavailable" — never a positive verification
       // result, and never a negative determination either.
       const unavailable = isUnavailableError(err);
+      const errorCode = outageErrorCode(err);
+
+      // Degraded mode: if we hold a cached snapshot, serve it explicitly marked
+      // as stale (never as live) so clients can distinguish it from an
+      // authoritative verification.
+      if (cached) {
+        const { records, meta } = paginateRecords(cached.records, pagination);
+        return res.status(unavailable ? 503 : 500).json({
+          wallet,
+          status: VERIFY_STATUS.UNAVAILABLE,
+          verified: false,
+          vaccinated: cached.vaccinated,
+          record_count: records.length,
+          records,
+          meta,
+          error: errorMessage,
+          errorCode,
+          degradedMode: degradedModeMessage(errorCode),
+          freshness: buildFreshness({
+            dataSource: DATA_SOURCE.STALE,
+            lastVerifiedAt: cached.timestamp,
+            degraded: true,
+            errorCode,
+          }),
+          requestId: req.id,
+        });
+      }
+
       res.status(unavailable ? 503 : 500).json({
         wallet,
         status: VERIFY_STATUS.UNAVAILABLE,
         verified: false,
         error: errorMessage,
+        errorCode,
+        degradedMode: degradedModeMessage(errorCode),
+        freshness: buildFreshness({
+          dataSource: DATA_SOURCE.UNAVAILABLE,
+          lastVerifiedAt: null,
+          degraded: true,
+          errorCode,
+        }),
         requestId: req.id
       });
     }
@@ -652,6 +806,8 @@ router.verifyCache = verifyCache;
 router.toPublicRecord = toPublicRecord;
 router.toPublicRecords = toPublicRecords;
 router.VERIFY_STATUS = VERIFY_STATUS;
+router.DATA_SOURCE = DATA_SOURCE;
+router.OUTAGE_ERROR_CODE = OUTAGE_ERROR_CODE;
 router.MAX_RECORDS_LIMIT = MAX_RECORDS_LIMIT;
 router.DEFAULT_RECORDS_LIMIT = DEFAULT_RECORDS_LIMIT;
 router.parsePagination = parsePagination;
