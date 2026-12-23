@@ -130,6 +130,49 @@ accepted. Oversized batches fail fast rather than being partially processed.
 These limits are covered by boundary tests in the backend test suite
 (at, below, and above each threshold).
 
+## Concurrent mint load-test budgets
+
+The concurrent mint load test (`backend` test suite, `load` profile) submits
+realistic issuer bursts to confirm that database, idempotency, and on-chain
+behaviour hold under concurrency. Its assertions reference the budgets below as
+the single source of truth; if a budget changes, update this section and the
+test together.
+
+### Idempotency budget
+
+| Metric | Budget | Notes |
+|---|---|---|
+| Duplicate records per logical mint request | **0** | Concurrent submissions of the same logical request (same issuer + idempotency key) must resolve to exactly one stored record; all other responses return the existing record |
+| Duplicate on-chain submissions | **0** | Only the winning request may broadcast a transaction; losers must short-circuit on the idempotency record |
+
+### Per-issuer mint rate-limit budget
+
+| Limit | Value | Semantics |
+|---|---|---|
+| Mint requests per issuer | 10 requests / second | Sustained rate per issuer API key; bursts above this are rejected with HTTP 429 and `error: "rate_limited"` |
+| Burst allowance | 20 requests | Token-bucket burst capacity per issuer before throttling begins |
+| Retry-After header | 1 s | Returned on 429 responses so clients can back off deterministically |
+
+The load test asserts that no issuer exceeds the sustained rate and that
+throttled requests are rejected rather than queued unboundedly.
+
+### Soroban RPC call budget per logical mint request
+
+Each logical mint request (one accepted, non-duplicate submission) is expected
+to consume at most:
+
+| RPC call | Count | Notes |
+|---|---|---|
+| `simulateTransaction` | 1 | Resource/fee estimation before submission |
+| `sendTransaction` | 1 | Broadcast of the signed transaction |
+| `getTransaction` (poll) | ≤ 10 | Polled until confirmed or the per-request timeout (5 s) elapses |
+
+Total: **≤ 12 RPC calls per logical mint request**. Duplicate logical requests
+must consume **0** RPC calls (they short-circuit on the idempotency record).
+The load test asserts the observed RPC call count stays within this budget and
+that the `backend` container remains within its CPU/memory limits (see the
+per-service breakdown above) throughout the burst.
+
 ## Adjusting limits
 
 If you observe legitimate OOM kills under normal load, increase the memory limit

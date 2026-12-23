@@ -183,6 +183,40 @@ Until a drill has been recorded here, treat the RPO/RTO figures as targets only 
 ### Recording Results
 Each drill records: drill date, backup file used, integrity-check outcome, database and indexed-ledger validation results, measured RPO (age of restored backup) and measured RTO (elapsed drill time), and any issues found. Results are recorded in the drill log (e.g. `docs/restore_drills.md` or the team's operations tracker) and reviewed at the next operations sync.
 
+### Restore-Drill Evidence Format
+The drill is executed by `backup/test_backup.sh`, which emits a machine-readable evidence record alongside the human-readable drill log. The evidence record is a JSON object written to the drill evidence location (e.g. `backup/evidence/restore_drill_YYYYMMDD_HHMMSS.json`) and contains at least:
+
+```json
+{
+  "drill_id": "restore-drill-YYYYMMDD_HHMMSS",
+  "drill_date": "YYYY-MM-DDTHH:MM:SSZ",
+  "backup_file": "vaccichain_YYYYMMDD_HHMMSS.db",
+  "backup_checksum": "<sha256>",
+  "integrity_check": "passed",
+  "database_integrity": "ok",
+  "indexed_ledger_integrity": "passed",
+  "api_smoke_check": "passed",
+  "measured_rpo_hours": 12.5,
+  "measured_rto_minutes": 47,
+  "outcome": "passed",
+  "issues": []
+}
+```
+
+- `outcome` is `passed` only when every validation step (integrity check, database integrity, indexed-ledger integrity, API smoke check) succeeded and the measured objectives were met.
+- `measured_rpo_hours` is the age of the restored backup at drill time; `measured_rto_minutes` is the elapsed time from drill start to a validated, serving environment.
+- Any failed step or unmet objective must set `outcome` to `failed` and list the failure in `issues`.
+
+### Evidence Freshness Window
+Release qualification requires a **successful** restore drill whose `drill_date` is within the last **35 days** (one monthly cadence plus a 5-day grace period). Evidence older than this window is treated as missing.
+
+### Release Qualification Policy
+Restore evidence is a mandatory release gate (see the release qualification checklist):
+- Release evidence must include the latest successful restore drill record and its measured RPO/RTO values.
+- **Missing or failed restore evidence blocks production promotion.** If no successful drill record exists within the freshness window, or the latest record has `outcome: "failed"`, or measured RPO exceeds 24 hours, or measured RTO exceeds 2 hours, the release cannot be promoted to production until a passing drill is completed and recorded.
+- The gate is enforced by the release qualification check, which reads the evidence record and fails closed when the record is absent, stale, or unsuccessful.
+=======
+
 ## Troubleshooting
 - **Database Locked / Corrupted**: Ensure the backend service is fully stopped before copying the database over. `sql.js` loads the DB entirely into memory, so live replacement will fail or cause corruption when it flushes.
 - **Permissions**: Make sure the replacement database file has appropriate permissions so that the node.js backend user can read/write to it. Running the `docker run alpine cp ...` as shown above ensures it runs as root within the volume, which matches the default Docker volume behaviour.

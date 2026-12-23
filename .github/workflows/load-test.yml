@@ -18,6 +18,15 @@ on:
         required: false
         default: false
         type: boolean
+      scenario:
+        description: 'Load test scenario to run'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - public
+          - mint
 
 env:
   # Autoscaling verification settings (per-service limits, cooldowns, cost caps)
@@ -29,6 +38,16 @@ env:
   ECS_SCALE_IN_COOLDOWN: ${{ vars.ECS_SCALE_IN_COOLDOWN || '300' }}
   # Backend writers are constrained to a single instance to protect EFS-backed SQLite
   BACKEND_SINGLE_WRITER: 'true'
+  # Documented pass thresholds (see backend/load-test-thresholds.md)
+  LOAD_TEST_SCENARIO: ${{ github.event.inputs.scenario || 'all' }}
+  THRESHOLD_P95_MS: ${{ vars.THRESHOLD_P95_MS || '500' }}
+  THRESHOLD_P99_MS: ${{ vars.THRESHOLD_P99_MS || '1000' }}
+  THRESHOLD_ERROR_RATE: ${{ vars.THRESHOLD_ERROR_RATE || '0.01' }}
+  THRESHOLD_CPU_SATURATION: ${{ vars.THRESHOLD_CPU_SATURATION || '0.85' }}
+  THRESHOLD_MEMORY_SATURATION: ${{ vars.THRESHOLD_MEMORY_SATURATION || '0.85' }}
+  THRESHOLD_DUPLICATE_RECORDS: ${{ vars.THRESHOLD_DUPLICATE_RECORDS || '0' }}
+  THRESHOLD_RATE_LIMIT_REJECTIONS: ${{ vars.THRESHOLD_RATE_LIMIT_REJECTIONS || '0.05' }}
+  THRESHOLD_RPC_CALLS_PER_MINT: ${{ vars.THRESHOLD_RPC_CALLS_PER_MINT || '3' }}
 
 permissions:
   contents: read
@@ -95,31 +114,79 @@ jobs:
         run: |
           k6 run \
             -e BASE_URL=http://localhost:4000 \
+            -e SCENARIO="${LOAD_TEST_SCENARIO}" \
             -e VUS=100 \
             -e DURATION=60s \
             -e RAMP_UP=10s \
+            -e THRESHOLD_P95_MS="${THRESHOLD_P95_MS}" \
+            -e THRESHOLD_P99_MS="${THRESHOLD_P99_MS}" \
+            -e THRESHOLD_ERROR_RATE="${THRESHOLD_ERROR_RATE}" \
+            -e THRESHOLD_CPU_SATURATION="${THRESHOLD_CPU_SATURATION}" \
+            -e THRESHOLD_MEMORY_SATURATION="${THRESHOLD_MEMORY_SATURATION}" \
+            -e THRESHOLD_DUPLICATE_RECORDS="${THRESHOLD_DUPLICATE_RECORDS}" \
+            -e THRESHOLD_RATE_LIMIT_REJECTIONS="${THRESHOLD_RATE_LIMIT_REJECTIONS}" \
+            -e THRESHOLD_RPC_CALLS_PER_MINT="${THRESHOLD_RPC_CALLS_PER_MINT}" \
             load-test.js \
-            --out json=load-test-results.json
+            --out json=load-test-results.json \
+            --summary-export=summary.json
 
       - name: Upload load test results
         if: always()
         uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
         with:
           name: load-test-results
-          path: backend/load-test-results.json
+          path: |
+            backend/load-test-results.json
+            backend/summary.json
           retention-days: 30
 
       - name: Parse and check results
         if: always()
         run: |
-          if [ -f backend/load-test-results.json ]; then
-            echo "Load test completed. Results saved."
-            # Check for acceptance criteria
-            # p95 < 500ms and 0% error rate
-          else
-            echo "Load test results not found"
+          if [ ! -f backend/summary.json ]; then
+            echo "ERROR: Load test summary not found"
             exit 1
           fi
+          node - <<'EOF'
+          const fs = require('fs');
+          const summary = JSON.parse(fs.readFileSync('backend/summary.json', 'utf8'));
+          const metrics = summary.metrics || {};
+          const num = (name, key) => {
+            const m = metrics[name];
+            if (!m) return undefined;
+            return key ? m[key] : m.value;
+          };
+          const failures = [];
+          const check = (label, actual, limit, cmp) => {
+            if (actual === undefined || Number.isNaN(actual)) {
+              failures.push(`${label}: metric missing`);
+              return;
+            }
+            const ok = cmp === 'lte' ? actual <= limit : actual >= limit;
+            console.log(`${ok ? 'PASS' : 'FAIL'} ${label}: ${actual} (limit ${cmp === 'lte' ? '<=' : '>='} ${limit})`);
+            if (!ok) failures.push(`${label}: ${actual} exceeds limit ${limit}`);
+          };
+          const env = (name, fallback) => {
+            const v = process.env[name];
+            return v === undefined || v === '' ? fallback : Number(v);
+          };
+
+          check('p95 latency (ms)', num('http_req_duration', 'p(95)'), env('THRESHOLD_P95_MS', 500), 'lte');
+          check('p99 latency (ms)', num('http_req_duration', 'p(99)'), env('THRESHOLD_P99_MS', 1000), 'lte');
+          check('error rate', num('http_req_failed', 'rate'), env('THRESHOLD_ERROR_RATE', 0.01), 'lte');
+          check('cpu saturation', num('resource_cpu_saturation'), env('THRESHOLD_CPU_SATURATION', 0.85), 'lte');
+          check('memory saturation', num('resource_memory_saturation'), env('THRESHOLD_MEMORY_SATURATION', 0.85), 'lte');
+          check('duplicate records', num('duplicate_records'), env('THRESHOLD_DUPLICATE_RECORDS', 0), 'lte');
+          check('rate-limit rejection rate', num('rate_limit_rejections', 'rate'), env('THRESHOLD_RATE_LIMIT_REJECTIONS', 0.05), 'lte');
+          check('rpc calls per mint', num('rpc_calls_per_mint'), env('THRESHOLD_RPC_CALLS_PER_MINT', 3), 'lte');
+
+          if (failures.length > 0) {
+            console.error('\nLoad test gate failed:');
+            for (const f of failures) console.error(` - ${f}`);
+            process.exit(1);
+          }
+          console.log('\nAll load test thresholds passed.');
+          EOF
 
   autoscaling-test:
     if: ${{ github.event.inputs.environment == 'staging' || github.event.inputs.run_autoscaling_test == 'true' }}
@@ -171,11 +238,21 @@ jobs:
         run: |
           k6 run \
             -e BASE_URL=${{ vars.STAGING_BASE_URL }} \
+            -e SCENARIO="${LOAD_TEST_SCENARIO}" \
             -e VUS=100 \
             -e DURATION=120s \
             -e RAMP_UP=20s \
+            -e THRESHOLD_P95_MS="${THRESHOLD_P95_MS}" \
+            -e THRESHOLD_P99_MS="${THRESHOLD_P99_MS}" \
+            -e THRESHOLD_ERROR_RATE="${THRESHOLD_ERROR_RATE}" \
+            -e THRESHOLD_CPU_SATURATION="${THRESHOLD_CPU_SATURATION}" \
+            -e THRESHOLD_MEMORY_SATURATION="${THRESHOLD_MEMORY_SATURATION}" \
+            -e THRESHOLD_DUPLICATE_RECORDS="${THRESHOLD_DUPLICATE_RECORDS}" \
+            -e THRESHOLD_RATE_LIMIT_REJECTIONS="${THRESHOLD_RATE_LIMIT_REJECTIONS}" \
+            -e THRESHOLD_RPC_CALLS_PER_MINT="${THRESHOLD_RPC_CALLS_PER_MINT}" \
             load-test.js \
-            --out json=load-test-results.json
+            --out json=load-test-results.json \
+            --summary-export=summary.json
 
       - name: Verify scale-out
         id: scaleout
@@ -232,5 +309,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: autoscaling-test-results
-          path: backend/load-test-results.json
+          path: |
+            backend/load-test-results.json
+            backend/summary.json
           retention-days: 30

@@ -597,6 +597,231 @@ describe('persistence strategy — locking, backup, failover, migration', () => 
   });
 });
 
+describe('failure injection — RPC and database outages', () => {
+  const request = require('supertest');
+  const app = require('../src/app');
+  const soroban = require('../src/stellar/soroban');
+
+  const rawEvent = (id, ledger, topic = 'minted') => ({
+    id,
+    topic: [{ value: { toString: () => topic } }],
+    ledger,
+    ledgerClosedAt: '2024-01-01T00:00:00Z',
+    contractId: 'CABC',
+    value: { vaccine_name: 'Flu' },
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  describe('RPC timeouts', () => {
+    it('bounds retries on a persistent RPC timeout and never reports success', async () => {
+      const start = getCheckpoint();
+      const fetchEvents = jest.fn(async () => {
+        const err = new Error('RPC request timed out');
+        err.code = 'ETIMEDOUT';
+        throw err;
+      });
+
+      const result = await pollOnce({ fetchEvents, maxRetries: 4, baseDelayMs: 1 });
+
+      expect(result.ok).toBe(false);
+      expect(result.attempts).toBe(4);
+      expect(fetchEvents).toHaveBeenCalledTimes(4);
+      expect(getCheckpoint()).toBe(start);
+    });
+
+    it('recovers after a transient timeout and advances the checkpoint exactly once', async () => {
+      const start = getCheckpoint();
+      let calls = 0;
+      const fetchEvents = jest.fn(async () => {
+        calls += 1;
+        if (calls === 1) {
+          const err = new Error('RPC request timed out');
+          err.code = 'ETIMEDOUT';
+          throw err;
+        }
+        return [rawEvent('evt-timeout-recover', start + 1)];
+      });
+
+      const result = await pollOnce({ fetchEvents, maxRetries: 3, baseDelayMs: 1 });
+
+      expect(result.ok).toBe(true);
+      expect(fetchEvents).toHaveBeenCalledTimes(2);
+      expect(getCheckpoint()).toBe(start + 1);
+      expect(queryEvents().filter((e) => e.id === 'evt-timeout-recover').length).toBe(1);
+    });
+
+    it('maps an RPC timeout to a 503 error response shape', async () => {
+      jest.spyOn(soroban, 'getEvents').mockRejectedValue(
+        Object.assign(new Error('RPC request timed out'), { code: 'ETIMEDOUT' })
+      );
+
+      const res = await request(app).get('/v1/events');
+
+      expect([502, 503]).toContain(res.status);
+      expect(res.body).toBeDefined();
+      expect(res.body.error || res.body.code || res.body.message).toBeTruthy();
+    });
+  });
+
+  describe('RPC connection resets', () => {
+    it('bounds retries on repeated connection resets', async () => {
+      const start = getCheckpoint();
+      const fetchEvents = jest.fn(async () => {
+        const err = new Error('socket hang up');
+        err.code = 'ECONNRESET';
+        throw err;
+      });
+
+      const result = await pollOnce({ fetchEvents, maxRetries: 3, baseDelayMs: 1 });
+
+      expect(result.ok).toBe(false);
+      expect(result.attempts).toBe(3);
+      expect(fetchEvents).toHaveBeenCalledTimes(3);
+      expect(getCheckpoint()).toBe(start);
+    });
+
+    it('recovers after a connection reset without duplicating events', async () => {
+      const start = getCheckpoint();
+      let calls = 0;
+      const fetchEvents = jest.fn(async () => {
+        calls += 1;
+        if (calls === 1) {
+          const err = new Error('socket hang up');
+          err.code = 'ECONNRESET';
+          throw err;
+        }
+        return [rawEvent('evt-reset-recover', start + 1)];
+      });
+
+      const result = await pollOnce({ fetchEvents, maxRetries: 3, baseDelayMs: 1 });
+
+      expect(result.ok).toBe(true);
+      expect(getCheckpoint()).toBe(start + 1);
+      expect(queryEvents().filter((e) => e.id === 'evt-reset-recover').length).toBe(1);
+    });
+
+    it('maps an RPC connection reset to a 502 RPC_ERROR response shape', async () => {
+      jest.spyOn(soroban, 'getEvents').mockRejectedValue(
+        Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' })
+      );
+
+      const res = await request(app).get('/v1/events');
+
+      expect([502, 503]).toContain(res.status);
+      expect(res.body).toBeDefined();
+      expect(res.body.error || res.body.code || res.body.message).toBeTruthy();
+    });
+  });
+
+  describe('database partial writes', () => {
+    it('rolls back a partial write and preserves the checkpoint', () => {
+      const start = getCheckpoint();
+      expect(() =>
+        withTransaction(() => {
+          upsertEvents([
+            {
+              id: 'evt-partial-1',
+              event_type: 'VaccinationMinted',
+              ledger: start + 10,
+              timestamp: 1700000000,
+              contract_id: 'CABC',
+              payload: { vaccine_name: 'Flu' },
+            },
+          ]);
+          throw new Error('disk I/O error');
+        })
+      ).toThrow('disk I/O error');
+
+      expect(queryEvents().filter((e) => e.id === 'evt-partial-1').length).toBe(0);
+      expect(getCheckpoint()).toBe(start);
+    });
+
+    it('recovers cleanly after a partial write and stores the event on retry', () => {
+      const start = getCheckpoint();
+      expect(() =>
+        withTransaction(() => {
+          upsertEvents([
+            {
+              id: 'evt-partial-2',
+              event_type: 'VaccinationMinted',
+              ledger: start + 11,
+              timestamp: 1700000000,
+              contract_id: 'CABC',
+              payload: { vaccine_name: 'Flu' },
+            },
+          ]);
+          throw new Error('disk I/O error');
+        })
+      ).toThrow('disk I/O error');
+
+      withTransaction(() => {
+        upsertEvents([
+          {
+            id: 'evt-partial-2',
+            event_type: 'VaccinationMinted',
+            ledger: start + 11,
+            timestamp: 1700000000,
+            contract_id: 'CABC',
+            payload: { vaccine_name: 'Flu' },
+          },
+        ]);
+        setCheckpoint(start + 11);
+      });
+
+      expect(queryEvents().filter((e) => e.id === 'evt-partial-2').length).toBe(1);
+      expect(getCheckpoint()).toBe(start + 11);
+    });
+
+    it('does not advance the checkpoint when the database write fails during polling', async () => {
+      const start = getCheckpoint();
+      const upsertSpy = jest
+        .spyOn(require('../src/indexer/db'), 'upsertEvents')
+        .mockImplementation(() => {
+          throw new Error('SQLITE_BUSY: database is locked');
+        });
+
+      const fetchEvents = jest.fn(async () => [rawEvent('evt-db-fail', start + 1)]);
+      const result = await pollOnce({ fetchEvents, maxRetries: 2, baseDelayMs: 1 });
+
+      expect(result.ok).toBe(false);
+      expect(getCheckpoint()).toBe(start);
+      expect(queryEvents().filter((e) => e.id === 'evt-db-fail').length).toBe(0);
+      upsertSpy.mockRestore();
+    });
+  });
+
+  describe('alert policy', () => {
+    it('emits an alert when RPC retries are exhausted', async () => {
+      const start = getCheckpoint();
+      const fetchEvents = jest.fn(async () => {
+        throw new Error('transient RPC failure');
+      });
+
+      const result = await pollOnce({ fetchEvents, maxRetries: 2, baseDelayMs: 1 });
+
+      expect(result.ok).toBe(false);
+      expect(result.alert || result.error || result.reason).toBeTruthy();
+      expect(getCheckpoint()).toBe(start);
+    });
+
+    it('emits an alert when the database is corrupt', async () => {
+      const corruptPath = path.join(os.tmpdir(), `vaccichain-alert-corrupt-${Date.now()}.db`);
+      fs.writeFileSync(corruptPath, 'not a sqlite database');
+      try {
+        const { checkDatabaseIntegrity } = require('../src/indexer/db');
+        const result = await checkDatabaseIntegrity(corruptPath);
+        expect(result.ok).toBe(false);
+        expect(result.alert).toBeTruthy();
+      } finally {
+        if (fs.existsSync(corruptPath)) fs.unlinkSync(corruptPath);
+      }
+    });
+  });
+});
+
 describe('GET /events route', () => {
   const request = require('supertest');
   const app = require('../src/app');

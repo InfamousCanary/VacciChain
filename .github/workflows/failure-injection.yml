@@ -18,6 +18,12 @@ on:
           - latency
           - http-errors
           - poller-stall
+          - rpc-timeout
+          - rpc-reset
+          - db-timeout
+          - db-reset
+          - db-partial-write
+          - recovery
       confirm_staging:
         description: "Type 'staging' to confirm this targets the non-production environment"
         required: true
@@ -68,7 +74,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: ${{ fromJSON(github.event_name == 'workflow_dispatch' && github.event.inputs.scenario != 'all' && format('["{0}"]', github.event.inputs.scenario) || '["latency","http-errors","poller-stall"]') }}
+        scenario: ${{ fromJSON(github.event_name == 'workflow_dispatch' && github.event.inputs.scenario != 'all' && format('["{0}"]', github.event.inputs.scenario) || '["latency","http-errors","poller-stall","rpc-timeout","rpc-reset","db-timeout","db-reset","db-partial-write","recovery"]') }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -140,5 +146,50 @@ jobs:
         with:
           name: failure-injection-report-${{ matrix.scenario }}
           path: failure-injection-report-*.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  rpc-db-fault-tests:
+    name: RPC and database fault-injection tests
+    needs: guard
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Run RPC and database fault-injection suite
+        env:
+          FAILURE_INJECTION_ENV: ${{ env.ENVIRONMENT }}
+          FAILURE_INJECTION_SCENARIO: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.scenario || 'all' }}
+        run: |
+          set -euo pipefail
+          if [ "${FAILURE_INJECTION_ENV}" = "production" ] || [ "${FAILURE_INJECTION_ENV}" = "prod" ]; then
+            echo "::error::Failure injection must not run against production."
+            exit 1
+          fi
+          python -m pytest tests/failure_injection \
+            -m "rpc or database" \
+            --junitxml=failure-injection-report-rpc-db.xml \
+            --json-report --json-report-file=failure-injection-report-rpc-db.json
+
+      - name: Upload RPC/database fault-injection report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failure-injection-report-rpc-db
+          path: |
+            failure-injection-report-rpc-db.xml
+            failure-injection-report-rpc-db.json
           if-no-files-found: ignore
           retention-days: 14
