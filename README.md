@@ -42,6 +42,8 @@ A production-equivalent staging environment is automatically deployed on every m
 
 See [docs/staging-environment.md](docs/staging-environment.md) for testing and monitoring procedures.
 
+For database schema upgrades, backup schedules, retention, restore verification, and recovery objectives, see [docs/database-migration-backup.md](docs/database-migration-backup.md).
+
 ---
 
 ##  Architecture

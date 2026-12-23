@@ -2,6 +2,8 @@
 
 This document outlines the procedure to restore the analytics database (SQLite) from an S3 backup. The backup system automatically creates daily copies of the database to S3.
 
+> **Related guides:** For schema upgrades, the backup schedule/retention policy, and the full migration workflow, see the consolidated guide in [`docs/database-migration-backup.md`](./database-migration-backup.md). This document covers restore, drills, and recovery objectives; the two documents are kept in sync.
+
 ## Prerequisites
 - Access to the S3 bucket where backups are stored (`S3_BUCKET_NAME`).
 - AWS CLI installed locally, or access to the AWS Console.
@@ -54,6 +56,31 @@ And then checking:
 
 ## Backup Integrity Checks
 Before relying on any backup for a restore (including drills), confirm it passed the automated integrity checks. Backup jobs emit success/failure metrics and validate that each archive is complete, readable, and encrypted; an alert fires when an expected backup is missing or invalid. If a backup has not passed these checks, do not use it for a restore — select the most recent backup that did.
+
+## Backup Schedule and Retention Policy
+
+The backup implementation lives in `backup/backup.sh`, and its automated tests live in `backup/test_backup.sh`. Run `backup/test_backup.sh` after any change to the backup script to confirm the integrity checks still pass.
+
+### Schedule
+- **Daily full backup**: `backup/backup.sh` runs once per day (scheduled via cron / the deployment job) and uploads `vaccichain_YYYYMMDD_HHMMSS.db` to `s3://<S3_BUCKET_NAME>/`.
+- **Integrity check**: each run validates the archive is complete, readable, and encrypted, and emits success/failure metrics. A missing or invalid backup raises an alert.
+- **Restore drill**: monthly, first business week (see [Scheduled Restore Drills](#scheduled-restore-drills)).
+
+### Retention
+- **Daily backups**: retained for 30 days.
+- **Monthly backups**: the last backup of each month is retained for 12 months.
+- **Protected records** (recovery checkpoints, audit logs, backup catalog) are exempt from purge — see [Retention and Purge Interaction with Recovery](#retention-and-purge-interaction-with-recovery).
+
+The exact retention windows are configured in `backup/backup.sh`; if you change them there, update this section and `docs/database-migration-backup.md` in the same change.
+
+## Schema Migration (Staging First)
+
+Schema upgrades must be rehearsed against a copy of the current production schema in staging before touching production. The full procedure — including how to take a pre-migration backup, apply migrations, and roll back — is documented in [`docs/database-migration-backup.md`](./database-migration-backup.md). In short:
+
+1. Take a fresh backup with `backup/backup.sh` and confirm it passes the integrity checks.
+2. Restore that backup into an isolated staging environment (same steps as the drill below).
+3. Apply the schema migration in staging and run the [Post-Restore Validation](#post-restore-validation) checks.
+4. Only after staging validation passes, schedule the production migration with a rollback plan that restores the pre-migration backup.
 
 ## Retention and Purge Interaction with Recovery
 
@@ -117,14 +144,41 @@ Drills are executed in a dedicated, isolated environment that never shares volum
    ```
 
 ### Post-Restore Validation
-Run both integrity checks against the restored drill environment and record the results:
-- **Database integrity**: run `PRAGMA integrity_check;` against the restored SQLite file and confirm it returns `ok`. Also confirm expected tables are present and row counts are non-zero.
-- **Indexed-ledger integrity**: verify the indexed ledger matches the database — recompute ledger hashes/chain links from the restored records and confirm they match the stored indexed values, with no gaps or orphaned entries.
-- **API smoke check**: `curl http://localhost:8001/analytics/rates` returns valid data.
+Run the following checks against the restored drill environment and record the results. Every item must pass before the restore is considered successful.
+
+#### Restore Verification Checklist
+- [ ] **Backup integrity**: the backup passed the automated integrity checks (see [Backup Integrity Checks](#backup-integrity-checks)).
+- [ ] **Checksum match**: the downloaded file's checksum matches the checksum recorded in the backup catalog / checkpoint metadata:
+  ```bash
+  sha256sum ./vaccichain.db
+  ```
+- [ ] **Database integrity**: `PRAGMA integrity_check;` against the restored SQLite file returns `ok`:
+  ```bash
+  docker compose -p vaccichain-drill exec backend node -e "/* open DB and run PRAGMA integrity_check */"
+  ```
+- [ ] **Expected tables present**: the expected schema tables exist (compare against the migration list in `docs/database-migration-backup.md`).
+- [ ] **Row counts non-zero and plausible**: key tables have non-zero row counts consistent with the backup timestamp (no empty or truncated tables).
+- [ ] **Indexed-ledger integrity**: recompute ledger hashes/chain links from the restored records and confirm they match the stored indexed values, with no gaps or orphaned entries.
+- [ ] **API smoke check**: `curl http://localhost:8001/analytics/rates` returns valid data.
+- [ ] **Results recorded**: drill date, backup file, checksum, validation outcomes, measured RPO/RTO, and any issues are logged (see [Recording Results](#recording-results)).
 
 ### RPO/RTO Targets
 - **RPO (Recovery Point Objective):** ≤ 24 hours (daily backups).
 - **RTO (Recovery Time Objective):** ≤ 2 hours from drill start to a validated, serving environment.
+
+### Tested RPO/RTO (Last Drill)
+The values below are the **tested** results from the most recent restore drill, not just targets. Update this table after every drill.
+
+| Field | Value |
+| --- | --- |
+| Drill date | _TBD — record date of last drill_ |
+| Backup used | _TBD — `vaccichain_YYYYMMDD_HHMMSS.db`_ |
+| Measured RPO | _TBD — age of restored backup at drill time_ |
+| Measured RTO | _TBD — elapsed time from drill start to validated, serving environment_ |
+| Methodology | Monthly drill in the isolated `vaccichain-drill` environment: restore latest integrity-checked backup, run the [Restore Verification Checklist](#restore-verification-checklist), measure backup age (RPO) and elapsed drill time (RTO). |
+| Outcome | _TBD — pass/fail and issues found_ |
+
+Until a drill has been recorded here, treat the RPO/RTO figures as targets only and do not claim them as tested.
 
 ### Recording Results
 Each drill records: drill date, backup file used, integrity-check outcome, database and indexed-ledger validation results, measured RPO (age of restored backup) and measured RTO (elapsed drill time), and any issues found. Results are recorded in the drill log (e.g. `docs/restore_drills.md` or the team's operations tracker) and reviewed at the next operations sync.
@@ -133,3 +187,4 @@ Each drill records: drill date, backup file used, integrity-check outcome, datab
 - **Database Locked / Corrupted**: Ensure the backend service is fully stopped before copying the database over. `sql.js` loads the DB entirely into memory, so live replacement will fail or cause corruption when it flushes.
 - **Permissions**: Make sure the replacement database file has appropriate permissions so that the node.js backend user can read/write to it. Running the `docker run alpine cp ...` as shown above ensures it runs as root within the volume, which matches the default Docker volume behaviour.
 - **Missing Restore Point After Purge**: If the expected backup or its checkpoint metadata is gone, a retention job may have deleted a protected record. Restore from the most recent backup with intact checkpoint metadata and file a bug against the purge job's data-class filters.
+- **Schema Mismatch After Restore**: If the restored database predates a schema migration, apply the pending migrations in staging first (see [`docs/database-migration-backup.md`](./database-migration-backup.md)) before pointing production at it.

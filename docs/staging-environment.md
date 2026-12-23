@@ -607,6 +607,23 @@ aws logs tail /ecs/vaccichain-staging --follow --since 10m
 3. Review backend logs for auth errors
 4. Restart service: `aws ecs update-service --cluster vaccichain-staging --service vaccichain-staging --force-new-deployment`
 
+## Database Migrations and Restore Validation in Staging
+
+Before promoting a change that touches the database schema or backup/restore
+tooling, rehearse it in staging against a **copy of the current production
+schema** — never against production itself.
+
+- **Schema upgrades:** follow [Database Migration and Backup Guide](database-migration-backup.md)
+  for the migration workflow, backup schedules, retention, and recovery
+  objectives. In staging, restore a recent production schema dump into the
+  staging database, apply the pending migrations there, and confirm the
+  application starts and passes the smoke tests before opening a production
+  promotion.
+- **Restore verification:** follow the [Restore Procedure](restore_procedure.md)
+  to perform a test restore in staging and record the measured RPO/RTO and the
+  validation results. A restore that has not been validated in staging should
+  not be relied on for production recovery.
+
 ## Promoting to Production
 
 Staging and production are deliberately separated. A staging deployment never
