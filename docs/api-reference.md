@@ -4,6 +4,12 @@ Base URL: `http://localhost:4000/v1`
 
 This document lists primary endpoints, request/response schemas, authentication requirements, and examples.
 
+Field-level definitions — units, accepted values, optionality, and source of truth for
+vaccination, issuer, and verification records — are maintained in the
+[Data Dictionary](./data-dictionary.md). Where this reference and the dictionary
+describe the same field, the dictionary is authoritative; this document links to it
+rather than duplicating the field tables.
+
 ## Authentication
 
 - SEP-10 flow issues a JWT on successful verification.
@@ -95,6 +101,9 @@ Revocation is **record-level and irreversible**. Revoking a vaccination record a
 - **Event representation:** each revocation emits a `revoke` contract event containing `{ token_id, issuer, revoked_at }`. Verifiers must treat any record with a `revoke` event as invalid regardless of other fields.
 - **Verifier interpretation:** `GET /verify/:wallet` excludes revoked records from `records` and reports `verified: true` only if at least one non-revoked record remains (per policy). Revoked records are never counted as valid.
 
+Field definitions for `token_id`, `issuer`, `revoked_at`, and the revocation status
+values are specified in the [Data Dictionary](./data-dictionary.md#revocation).
+
 ---
 
 ## Duplicate-record detection
@@ -172,7 +181,8 @@ Request body:
 }
 ```
 
-Date and time semantics:
+Date and time semantics (authoritative field definitions in the
+[Data Dictionary](./data-dictionary.md#dates)):
 
 - `date` is a **date-only** field in ISO 8601 calendar form `YYYY-MM-DD`. It
   represents the calendar date of vaccination and carries no time zone; it is
@@ -185,6 +195,10 @@ Date and time semantics:
   fields, and invalid calendar dates (e.g. `2026-02-30`).
 - Leap days (`2024-02-29`) are valid date-only values; non-leap `02-29` is
   rejected.
+
+Dose series and issuer identity semantics (which fields identify a dose within a
+series, and how `issuer` is resolved to a canonical issuer identity) are defined in
+the [Data Dictionary](./data-dictionary.md#dose-series).
 
 Response (201):
 ```json
@@ -253,7 +267,9 @@ Errors:
 - 400: invalid `page` or `limit` (non-integer, below minimum, or above the maximum page size)
 - 404: wallet not found (no records)
 
-Revoked records are excluded from `records`; see Revocation semantics.
+Revoked records are excluded from `records`; see Revocation semantics. Field
+definitions for the record objects returned in `data` are in the
+[Data Dictionary](./data-dictionary.md#vaccination-record).
 
 ---
 
@@ -317,6 +333,10 @@ Public verification never returns prohibited fields. The following are omitted f
 
 Only `vaccine`, `date`, and `issuer` are exposed per record. Public-chain data is
 not private; this endpoint only limits what the API surfaces.
+
+The `status` enum values (`valid`, `revoked`, `absent`, `unavailable`), the
+`verified` boolean, and the per-record `revoked` flag are defined in the
+[Data Dictionary](./data-dictionary.md#verification-status).
 
 ---
 
@@ -528,3 +548,7 @@ Issuer authorization decisions are cached to reduce contract lookups. The cache 
 ---
 
 For full endpoint listings, examples, and error codes, see the `backend/src/routes` implementations and expand this document as needed.
+
+For field-level definitions (units, accepted values, optionality, and source of
+truth) across API, database, contract, event, and UI names, see the
+[Data Dictionary](./data-dictionary.md).

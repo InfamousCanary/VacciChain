@@ -2,6 +2,8 @@
 
 Defined in `backend/src/schemas/vaccinationRecord.js`. Canonical names follow the contract's `VaccinationRecord`.
 
+> **Authoritative field reference:** [`docs/data-dictionary.md`](./data-dictionary.md) is the source of truth for cross-layer field mappings (API, database, contract, event, UI), units, accepted values, optionality, and semantics. This document describes the v1 record shape and its evolution rules; where the two differ, the data dictionary wins and this table should be updated to match.
+
 | Field | Issue request | Contract / API record | Indexed mint event |
 | --- | --- | --- | --- |
 | `schema_version` | optional, must be 1 | required; absent in old records, read as 1 | added on write or read |
