@@ -9,6 +9,9 @@ Welcome to VacciChain! This guide will help you view and manage your vaccination
 - [Viewing Your Records](#viewing-your-records)
 - [Exporting Your Certificate](#exporting-your-certificate)
 - [Sharing Your Status](#sharing-your-status)
+- [What Is Public and What Is Private](#what-is-public-and-what-is-private)
+- [Consent: Granting, Updating, and Revoking](#consent-granting-updating-and-revoking)
+- [Lost or Compromised Wallet](#lost-or-compromised-wallet)
 - [Troubleshooting](#troubleshooting)
 
 ---
@@ -164,6 +167,114 @@ When someone verifies your status, they see:
 
 ---
 
+## What Is Public and What Is Private
+
+VacciChain keeps two kinds of information in two different places. Understanding the difference helps you decide what to share.
+
+### Stored on the blockchain (public)
+
+These items are written to the Stellar blockchain and can be read by anyone who knows where to look:
+
+- Your **wallet address** (a public identifier, like an account number)
+- The **token ID** of each vaccination record
+- The **vaccine name**, **date administered**, and **issuer** attached to each record
+- The fact that a record exists and whether it has been **revoked** by the issuer
+
+Blockchain data is permanent and cannot be edited or deleted. Treat your wallet address as public information.
+
+### Stored off-chain (private)
+
+These items are kept in VacciChain's off-chain database and are only returned to you when you are signed in with your wallet:
+
+- Your **name** and contact details
+- Your **consent settings** (what you have chosen to share)
+- **Verification links** you have generated and their access history
+- Any **notes or metadata** your healthcare provider added that are not part of the on-chain record
+
+Off-chain data is not written to the blockchain and is not visible to the public. It is protected by access controls and is only shared according to the consent choices described below. For full details, see the [Privacy Policy](./privacy-policy.md).
+
+### What a verifier sees
+
+When someone opens a verification link you shared, they see only what your consent settings allow. By default, a verifier sees that a valid record exists and the vaccine name and date. Your name, contact details, and wallet address are not shown unless you explicitly enable them.
+
+---
+
+## Consent: Granting, Updating, and Revoking
+
+Consent controls who can see your off-chain details and which fields a verification link reveals. You manage it from **Privacy Settings** on your Patient Dashboard.
+
+### Granting consent
+
+1. Open **Privacy Settings**
+2. Choose the fields you want to share (for example, vaccine names, dates, issuer information)
+3. Optionally set an expiry for the consent
+4. Click **Save**
+
+Your consent is recorded off-chain and takes effect immediately for any verification link you create or open after saving.
+
+### Updating consent
+
+1. Open **Privacy Settings**
+2. Change your selections
+3. Click **Save**
+
+Updates apply to verification links you generate after the change. Links that were already shared keep the settings that were active when they were created until they expire or you revoke them. To apply new settings to an existing link, revoke the old link and create a new one.
+
+### Revoking consent
+
+1. Open **Privacy Settings**
+2. Turn off the fields you no longer want to share, or click **Revoke** on a specific verification link
+3. Click **Save**
+
+Revocation takes effect immediately for new verification requests. A verifier who already downloaded or screenshotted information before you revoked it will still have that copy — revocation cannot reach back in time.
+
+### What consent cannot change
+
+- **On-chain records cannot be deleted.** Revoking consent hides off-chain details and stops new verification links from working, but the vaccination record itself (token ID, vaccine name, date, issuer) remains on the blockchain permanently.
+- **Revocation is not deletion.** If you believe a record was issued in error, ask the issuing healthcare provider to revoke it on-chain. A revoked record is marked as revoked but is still visible as a historical entry.
+- **Consent does not affect the issuer's records.** Your healthcare provider keeps its own medical records under its own policies.
+
+---
+
+## Lost or Compromised Wallet
+
+Your wallet is the key to your records. How you recover depends on whether you still have your recovery phrase.
+
+### If you lost access to your device but have your recovery phrase
+
+1. Install Freighter on a new device or browser
+2. Choose **Import existing wallet**
+3. Enter your 12- or 24-word recovery phrase
+4. Set a new password
+5. Connect to VacciChain — your records will appear automatically because they are tied to your wallet address, not your device
+
+Your consent settings and verification links are stored off-chain against your wallet address, so they are restored when you reconnect with the same wallet.
+
+### If you lost your recovery phrase
+
+VacciChain cannot recover your recovery phrase, reset it, or access your wallet on your behalf. There is no "forgot password" for a blockchain wallet.
+
+- If you still have access to the wallet on another device or browser, immediately move your records' control to a new wallet (see below) and stop using the old one.
+- If you have no access at all, the records remain on the blockchain but you cannot sign in to view or share them. Contact your healthcare provider — they can issue new records to a new wallet address you control.
+
+### If you think your wallet is compromised
+
+1. **Create a new wallet** in Freighter and save its recovery phrase somewhere safe and offline
+2. **Do not reuse the old recovery phrase** — anyone who has it can still use the old wallet
+3. **Contact your healthcare provider** and ask them to issue your records to your new wallet address
+4. **Revoke any verification links** you shared from the old wallet, if you can still sign in to it
+5. **Review your consent settings** on the new wallet and grant only what you need
+
+### What VacciChain can and cannot do
+
+- ✅ We can help you understand what is on-chain and what is off-chain
+- ✅ We can guide you through contacting your issuer to reissue records
+- ❌ We cannot recover, reset, or transfer a wallet for you
+- ❌ We cannot delete on-chain records or move them to a different wallet address
+- ❌ We cannot see your recovery phrase or private keys
+
+---
+
 ## Troubleshooting
 
 ### "Wallet Not Connected"
@@ -239,16 +350,16 @@ When someone verifies your status, they see:
 ## Frequently Asked Questions
 
 **Q: Is my data private?**  
-A: Yes. Your records are encrypted and only accessible with your wallet. VacciChain cannot access your data.
+A: Partly. The vaccination record itself (token ID, vaccine name, date, issuer) is public on the blockchain. Your name, contact details, consent settings, and verification links are stored off-chain and are only shared according to your consent choices. See [What Is Public and What Is Private](#what-is-public-and-what-is-private) and the [Privacy Policy](./privacy-policy.md).
 
 **Q: Can I lose my records?**  
-A: No. Records are stored on the Stellar blockchain permanently. As long as you have access to your wallet, you have access to your records.
+A: The on-chain record stays on the Stellar blockchain permanently. You can view and share it as long as you can sign in with the wallet that holds it.
 
 **Q: What if I lose my wallet?**  
-A: If you have your recovery phrase, you can restore your wallet on any device. Without it, your records are inaccessible.
+A: If you have your recovery phrase, you can restore your wallet on any device and your records will reappear. Without the recovery phrase, VacciChain cannot recover the wallet — ask your healthcare provider to issue new records to a new wallet. See [Lost or Compromised Wallet](#lost-or-compromised-wallet).
 
 **Q: Can I delete my records?**  
-A: No. Records are permanent on the blockchain. However, you can request revocation from the issuing healthcare provider.
+A: No. Records are permanent on the blockchain and cannot be deleted. You can revoke consent to stop sharing off-chain details, and you can ask the issuing healthcare provider to revoke the record on-chain.
 
 **Q: How much does this cost?**  
 A: VacciChain is free. You only pay minimal Stellar network fees (typically <$0.01).
@@ -269,5 +380,6 @@ A: Yes, if your mobile browser supports Freighter (iOS Safari, Android Chrome).
 ## Next Steps
 
 - [View the Issuer Guide](./user-guide-issuer.md) if you're a healthcare provider
+- [Read the Privacy Policy](./privacy-policy.md) for how data is stored and shared
 - [Learn about Stellar](https://developers.stellar.org/learn) for technical details
 - [Verify someone's status](../README.md#verification) using the public verification endpoint

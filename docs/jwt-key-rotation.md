@@ -126,3 +126,17 @@ Document key holders in your access-controlled secrets management system (e.g. A
 - Who has access to `JWT_SECRET`
 - When the last rotation occurred
 - Who performed the rotation
+
+## Key custody and rotation
+
+This section is a summary only. The authoritative register and step-by-step procedures for every key (SEP-10, JWT, issuer, admin, and cloud secrets) live in [docs/key-custody-runbook.md](./key-custody-runbook.md).
+
+| Field | JWT signing key |
+| --- | --- |
+| Owner role | Platform Security Lead (backup: Backend On-Call Lead) |
+| Storage location | Secrets manager (e.g. AWS Secrets Manager / HashiCorp Vault) injected as `JWT_SECRET`; never in git or plain `.env` on shared hosts |
+| Rotation frequency | Every 90 days, plus on any suspected exposure |
+| Compromise response | Rotate immediately, do **not** carry the compromised secret into `JWT_PREVIOUS_KEYS`, then revoke sessions and review audit logs |
+| Verification step | Confirm `POST /v1/admin/jwt/rotate` returns `{ "rotated": true, "kid": "<new>" }`, a freshly issued token carries the new `kid`, and tokens signed with the old key are rejected after the overlap window |
+
+**Role separation for runtime rotation:** calling `POST /v1/admin/jwt/rotate` requires an admin JWT, so the operator who holds the admin credential is not necessarily the key custodian. The custodian (owner role above) generates the new secret and updates the secrets manager; the admin operator only submits the rotation request and records the resulting `kid` and timestamp. No single person should both generate and deploy a secret without a second reviewer, and secret values must never be pasted into tickets, chat, or audit records.
