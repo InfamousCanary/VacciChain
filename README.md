@@ -109,7 +109,7 @@ See the visual architecture diagram in [docs/architecture.mmd](docs/architecture
 
 For an expanded developer setup walkthrough see [docs/setup-guide.md](docs/setup-guide.md).
 
-API integrators should consult the full API reference at [docs/api-reference.md](docs/api-reference.md).
+API integrators should consult the full API reference at [docs/api-reference.md](docs/api-reference.md) and the [authentication and role matrix](docs/api-authorization-matrix.md). Before relying on a verification result, read [what public verification proves and does not prove](docs/public-verification-privacy.md). Contract release, upgrade and rollback steps are in the [deployment runbook](docs/contract-deployment-runbook.md).
 See [Troubleshooting Guide](docs/troubleshooting.md) for common contract deployment, backend startup, frontend build, and Docker issues.
 
 See [CHANGELOG](CHANGELOG.md) for release history and versioned feature tracking.

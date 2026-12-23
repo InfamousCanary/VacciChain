@@ -39,7 +39,7 @@ Unacceptable behavior includes harassment, discrimination, intimidation, offensi
 
 Use the **Bug Report** issue template on GitHub:
 
-1. Go to [Issues → New Issue](../../issues/new/choose)
+1. Go to [Issues → New Issue](https://github.com/ZainabJane/VacciChain/issues/new/choose)
 2. Select **Bug Report**
 3. Fill in the description, steps to reproduce, expected vs. actual behavior, and your environment (OS, Node.js version, Docker version, etc.)
 4. Attach relevant logs or screenshots
@@ -52,7 +52,7 @@ Before opening a new bug report, search existing issues to avoid duplicates. If 
 
 Use the **Feature Request** issue template on GitHub:
 
-1. Go to [Issues → New Issue](../../issues/new/choose)
+1. Go to [Issues → New Issue](https://github.com/ZainabJane/VacciChain/issues/new/choose)
 2. Select **Feature Request**
 3. Describe the problem you are trying to solve, your proposed solution, and any alternatives you considered
 4. Fill in the acceptance criteria so reviewers know when the feature is complete
@@ -247,6 +247,8 @@ Keep the subject line under 72 characters. Use the body to explain *why*, not *w
 - Prefer `async/await` over raw Promise chains.
 - All route handlers must use the shared `validate` middleware (Zod schemas) for input validation.
 - Do not introduce new dependencies without discussion in an issue first.
+
+Documentation links and documented commands are checked in CI (see [docs/docs-ci.md](docs/docs-ci.md)); run `node scripts/docs/check-docs.js` locally before opening a docs PR.
 
 If a linter is configured in the project (`npm run lint`), run it before committing:
 

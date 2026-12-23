@@ -190,6 +190,8 @@ GET /v1/verify/:wallet
 - Prevents unbounded histories from exhausting memory, CPU, or bandwidth
 
 ### Not a Medical Determination
+See [public-verification-privacy.md](../docs/public-verification-privacy.md) for what a result proves and does not prove, and for privacy and retention implications.
+
 - Responses describe on-chain record state only; they are **not** a medical
   determination, diagnosis, or proof of immunity
 - `status: "absent"` or `status: "unavailable"` MUST NOT be interpreted as
