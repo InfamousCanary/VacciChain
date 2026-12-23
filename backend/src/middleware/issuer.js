@@ -1,5 +1,14 @@
-const { isAuthorizedIssuer, getIssuerState } = require('../stellar/issuerCache');
+const issuerCache = require('../stellar/issuerCache');
 const logger = require('../logger');
+
+const { isAuthorizedIssuer } = issuerCache;
+// The cache module may expose the richer state lookup under either name.
+const getIssuerState =
+  typeof issuerCache.getCachedIssuerState === 'function'
+    ? issuerCache.getCachedIssuerState
+    : typeof issuerCache.getIssuerState === 'function'
+      ? issuerCache.getIssuerState
+      : null;
 
 /**
  * Issuer lifecycle states.
@@ -28,14 +37,33 @@ const ISSUER_STATE = Object.freeze({
  */
 async function resolveIssuerState(wallet) {
   if (typeof getIssuerState === 'function') {
-    const state = await getIssuerState(wallet);
-    if (state && Object.values(ISSUER_STATE).includes(state)) {
-      return state;
+    try {
+      const state = await getIssuerState(wallet);
+      if (state && Object.values(ISSUER_STATE).includes(state)) {
+        return state;
+      }
+    } catch (error) {
+      logger.warn('Failed to resolve issuer state from cache', {
+        wallet,
+        error: error.message,
+      });
     }
   }
 
-  const isAuthorized = await isAuthorizedIssuer(wallet);
-  return isAuthorized ? ISSUER_STATE.ACTIVE : ISSUER_STATE.UNKNOWN;
+  if (typeof isAuthorizedIssuer !== 'function') {
+    return ISSUER_STATE.UNKNOWN;
+  }
+
+  try {
+    const isAuthorized = await isAuthorizedIssuer(wallet);
+    return isAuthorized === true ? ISSUER_STATE.ACTIVE : ISSUER_STATE.UNKNOWN;
+  } catch (error) {
+    logger.warn('Failed to resolve issuer authorization', {
+      wallet,
+      error: error.message,
+    });
+    return ISSUER_STATE.UNKNOWN;
+  }
 }
 
 /**
@@ -75,9 +103,17 @@ async function issuerMiddleware(req, res, next) {
     });
   }
 
+  if (typeof isAuthorizedIssuer !== 'function') {
+    logger.error('Issuer authorization check unavailable', { wallet });
+    return res.status(503).json({
+      error: 'Failed to verify issuer authorization',
+      code: 'ISSUER_AUTHORIZATION_CHECK_FAILED',
+    });
+  }
+
   try {
     const isAuthorized = await isAuthorizedIssuer(wallet);
-    if (!isAuthorized) {
+    if (isAuthorized !== true) {
       logger.warn('Unauthorized issuer attempt', { wallet });
       return res.status(403).json({
         error: 'Issuer authorization revoked or not found on-chain',
@@ -85,12 +121,15 @@ async function issuerMiddleware(req, res, next) {
       });
     }
   } catch (error) {
+    // Fail closed: any RPC/storage error denies access and never calls next().
     logger.error('Error verifying issuer allowlist', { wallet, error: error.message });
-    res.status(500).json({
+    return res.status(503).json({
       error: 'Failed to verify issuer authorization',
       code: 'ISSUER_AUTHORIZATION_CHECK_FAILED',
     });
   }
+
+  return next();
 }
 
 module.exports = issuerMiddleware;
