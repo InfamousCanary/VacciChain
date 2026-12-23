@@ -1,3 +1,25 @@
+# ── Security notes (Backlog #126) ────────────────────────────────────────────
+# Prometheus must never be exposed publicly or reachable from untrusted
+# networks. It is bound to the internal Docker network only and must be
+# fronted by a reverse proxy that enforces authentication (basic auth or
+# OIDC) and authorization, or by a private network path (VPN / bastion /
+# security-group-restricted ALB). Default credentials are rejected by
+# deployment validation (see monitoring/validate-monitoring.sh).
+#
+# Scrape targets that require authentication read credentials from
+# environment variables (never committed to this file). Set the following
+# variables in the deployment environment / secret store:
+#   PROMETHEUS_BASIC_AUTH_USER / PROMETHEUS_BASIC_AUTH_PASSWORD
+#   STAGING_SCRAPE_BASIC_AUTH_USER / STAGING_SCRAPE_BASIC_AUTH_PASSWORD
+#   CLOUDWATCH_EXPORTER_BASIC_AUTH_USER / CLOUDWATCH_EXPORTER_BASIC_AUTH_PASSWORD
+#   CADVISOR_BASIC_AUTH_USER / CADVISOR_BASIC_AUTH_PASSWORD
+#   NODE_EXPORTER_BASIC_AUTH_USER / NODE_EXPORTER_BASIC_AUTH_PASSWORD
+#   PUSHGATEWAY_BASIC_AUTH_USER / PUSHGATEWAY_BASIC_AUTH_PASSWORD
+#   ALERTMANAGER_BASIC_AUTH_USER / ALERTMANAGER_BASIC_AUTH_PASSWORD
+# If a target does not require auth in a given environment, leave the
+# corresponding variables unset; the target must still be reachable only
+# over the private network.
+
 global:
   scrape_interval: 30s
   evaluation_interval: 30s
@@ -6,6 +28,10 @@ alerting:
   alertmanagers:
     - static_configs:
         - targets: ["alertmanager:9093"]
+      # Alertmanager is protected by basic auth on the internal network.
+      basic_auth:
+        username: ${ALERTMANAGER_BASIC_AUTH_USER:-}
+        password: ${ALERTMANAGER_BASIC_AUTH_PASSWORD:-}
 
 rule_files:
   - /etc/prometheus/alerts.yml
@@ -58,6 +84,10 @@ scrape_configs:
           - ${STAGING_BACKEND_URL:-https://staging.vaccichain.example.com}/health
         labels:
           env: staging
+    # Authenticated probe: credentials are injected from the secret store.
+    basic_auth:
+      username: ${STAGING_SCRAPE_BASIC_AUTH_USER:-}
+      password: ${STAGING_SCRAPE_BASIC_AUTH_PASSWORD:-}
     relabel_configs:
       - source_labels: [__address__]
         target_label: __param_target
@@ -87,6 +117,9 @@ scrape_configs:
         labels:
           env: local
           source: cloudwatch
+    basic_auth:
+      username: ${CLOUDWATCH_EXPORTER_BASIC_AUTH_USER:-}
+      password: ${CLOUDWATCH_EXPORTER_BASIC_AUTH_PASSWORD:-}
 
   # ── ECS container-level resource usage (cAdvisor) ─────────────────────────
   # Provides per-task CPU/memory so scaling decisions can be validated
@@ -98,6 +131,9 @@ scrape_configs:
         labels:
           env: local
           source: cadvisor
+    basic_auth:
+      username: ${CADVISOR_BASIC_AUTH_USER:-}
+      password: ${CADVISOR_BASIC_AUTH_PASSWORD:-}
 
   # ── Backup job metrics (backup_* emitted by backup.sh) ────────────────────
   # backup.sh writes its metrics to the node_exporter textfile collector
@@ -109,6 +145,9 @@ scrape_configs:
         labels:
           env: local
           component: backup
+    basic_auth:
+      username: ${NODE_EXPORTER_BASIC_AUTH_USER:-}
+      password: ${NODE_EXPORTER_BASIC_AUTH_PASSWORD:-}
     relabel_configs:
       # Keep only backup_* series so this job stays focused on backup health.
       - source_labels: [__name__]
@@ -126,6 +165,9 @@ scrape_configs:
         labels:
           env: local
           component: backup
+    basic_auth:
+      username: ${PUSHGATEWAY_BASIC_AUTH_USER:-}
+      password: ${PUSHGATEWAY_BASIC_AUTH_PASSWORD:-}
     relabel_configs:
       - source_labels: [__name__]
         regex: backup_.*

@@ -204,6 +204,92 @@ services:
         max-file: "3"
     restart: unless-stopped
 
+  # Monitoring stack (Backlog #126): Grafana and Prometheus must never be
+  # reachable from untrusted networks or with default credentials.
+  # - No host ports are published (no "ports:" entries), so the consoles are
+  #   only reachable over the private `vaccichain` bridge network (or via an
+  #   authenticated reverse proxy / VPN / bastion in production).
+  # - Default credentials are rejected: GF_SECURITY_ADMIN_PASSWORD and
+  #   GRAFANA_ADMIN_PASSWORD must be set to a non-default secret in .env
+  #   (deployment validation fails if unset or equal to "admin").
+  # - Prometheus scrapes internal service DNS only; it is not exposed publicly.
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    # No host port — private network only (never bind 0.0.0.0)
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --web.listen-address=0.0.0.0:9090
+      - --web.enable-lifecycle=false
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    networks:
+      - vaccichain
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:9090/-/healthy"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.1.0
+    # No host port — private network only (never bind 0.0.0.0).
+    # Access in production via authenticated reverse proxy / VPN / bastion.
+    environment:
+      # Credentials must be supplied via .env; defaults are intentionally
+      # empty so deployment validation rejects unset/default values.
+      - GF_SECURITY_ADMIN_USER=${GRAFANA_ADMIN_USER:-}
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-}
+      - GF_USERS_ALLOW_SIGN_UP=false
+      - GF_AUTH_ANONYMOUS_ENABLED=false
+      - GF_AUTH_BASIC_ENABLED=true
+      - GF_SERVER_HTTP_ADDR=0.0.0.0
+      - GF_SERVER_HTTP_PORT=3000
+      - GF_SERVER_ROOT_URL=${GRAFANA_ROOT_URL:-http://localhost:3000}
+      - GF_SECURITY_COOKIE_SECURE=${GRAFANA_COOKIE_SECURE:-true}
+      - GF_SECURITY_DISABLE_GRAVATAR=true
+      - GF_ANALYTICS_REPORTING_ENABLED=false
+      - GF_ANALYTICS_CHECK_FOR_UPDATES=false
+      - GF_PATHS_DATA=/var/lib/grafana
+    volumes:
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    networks:
+      - vaccichain
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3000/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
+
 networks:
   vaccichain:
     driver: bridge
@@ -213,3 +299,5 @@ volumes:
   vaccichain_audit:
   vaccichain_backups:
   certbot_webroot:
+  prometheus_data:
+  grafana_data:

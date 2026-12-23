@@ -3,6 +3,11 @@ providers:
   - name: VacciChain
     type: file
     disableDeletion: true
+    allowUiUpdates: false
     updateIntervalSeconds: 30
     options:
       path: /etc/grafana/provisioning/dashboards
+      foldersFromFilesStructure: false
+# Security note: dashboards provisioned here are read-only and are only
+# accessible to authenticated, authorized Grafana users. Anonymous access
+# and public listener exposure must remain disabled in Grafana configuration.

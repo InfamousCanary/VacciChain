@@ -51,6 +51,7 @@ Complete these steps before touching any infrastructure.
 - [ ] AWS account limits reviewed (ECS tasks, ECR storage, Secrets Manager)
 - [ ] Mainnet launch checklist reviewed: [`docs/mainnet-launch.md`](./mainnet-launch.md)
 - [ ] Multisig signer set and threshold agreed with key custodians and documented in [`docs/admin-multisig.md`](./admin-multisig.md) (see [section 13](#13-multisig-admin-configuration))
+- [ ] Monitoring credentials set for Grafana and Prometheus (no default passwords) and monitoring ports bound to localhost/private interfaces only (see [section 20](#20-securing-grafana-and-prometheus-exposure))
 
 ---
 
@@ -1599,6 +1600,62 @@ If a signer key is lost or a custodian is unavailable, follow the recovery proce
 
 ---
 
+## 20. Securing Grafana and Prometheus Exposure
+
+Grafana and Prometheus are internal monitoring consoles. They must **never** be reachable with default credentials or from untrusted networks. Production access requires authenticated, authorized access through a controlled network path.
+
+### 20.1 Controlled Network Path
+
+Monitoring consoles are not exposed on the public internet. Access is granted only through one of the following controlled paths:
+
+| Path | When to use | Notes |
+|---|---|---|
+| **VPN** (preferred) | Day-to-day operator access | Connect to the corporate/ops VPN, then reach the console on its private address |
+| **Bastion host** | Break-glass access when VPN is unavailable | SSH to the bastion in the private subnet, then port-forward to the console |
+| **SSH tunnel** | Ad-hoc troubleshooting | `ssh -L 3000:grafana.internal:3000 bastion` — the console is never publicly bound |
+
+The ALB and security groups must **not** publish Grafana (3000) or Prometheus (9090) to `0.0.0.0/0`. Security group ingress for these ports is restricted to the VPN/bastion security group or the private subnet CIDR.
+
+```bash
+# Confirm monitoring ports are not publicly reachable
+aws ec2 describe-security-groups \
+  --filters Name=group-name,Values=vaccichain-prod-monitoring \
+  --query 'SecurityGroups[].IpPermissions[?FromPort==`3000` || FromPort==`9090`]'
+
+# From outside the VPC, the consoles must not respond
+curl -sf --max-time 5 https://app.yourdomain.com:3000/ || echo 'blocked as expected'
+curl -sf --max-time 5 https://app.yourdomain.com:9090/ || echo 'blocked as expected'
+```
+
+### 20.2 Authentication and Authorization
+
+- **Grafana:** `GF_SECURITY_ADMIN_PASSWORD` (and any other admin/operator credentials) must be set from AWS Secrets Manager — never left at the default `admin`/`admin`. Anonymous access (`GF_AUTH_ANONYMOUS_ENABLED`) must be `false`. Users authenticate via the configured identity provider or per-user accounts with least-privilege roles.
+- **Prometheus:** the Prometheus web UI/API must be protected by a reverse proxy that enforces authentication (basic auth with a secret from Secrets Manager, or OIDC). Prometheus itself has no built-in auth, so it must never be exposed without an authenticating proxy in front of it.
+- Credentials are rotated on the same cadence as other production secrets and are never committed to the repository or task definitions in plaintext.
+
+### 20.3 Deployment Validation
+
+Deployment validation **rejects** a release when either of the following is true:
+
+- A monitoring service is configured with a default or empty password (e.g. Grafana `admin`/`admin`, or Prometheus with no authenticating proxy).
+- A monitoring listener is bound to a public interface (`0.0.0.0` / `::`) or published through a public ALB listener or a `0.0.0.0/0` security group rule.
+
+Run the validation before applying infrastructure changes:
+
+```bash
+# Reject default/empty monitoring credentials
+grep -nE 'GF_SECURITY_ADMIN_PASSWORD\s*[:=]\s*"?(admin|)$' infra/envs/production/*.json \
+  && { echo "ERROR: default Grafana password detected"; exit 1; } || true
+
+# Reject public listener exposure for monitoring ports
+grep -nE '(3000|9090).*0\.0\.0\.0/0' infra/envs/production/*.tf \
+  && { echo "ERROR: monitoring port exposed publicly"; exit 1; } || true
+```
+
+A non-zero exit code blocks the deployment. Fix the configuration (set credentials from Secrets Manager, bind the listener to localhost/private interfaces, restrict security group ingress) and re-run validation.
+
+---
+
 ## References
 
 - [Infra README](../infra/README.md) — Terraform module details
@@ -1616,3 +1673,5 @@ If a signer key is lost or a custodian is unavailable, follow the recovery proce
 - [Stellar Documentation](https://developers.stellar.org/)
 - [AWS ECS Fargate](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/AWS_Fargate.html)
 - [AWS Secrets Manager](https://docs.aws.amazon.com/secretsmanager/)
+- [Grafana Security Configuration](https://grafana.com/docs/grafana/latest/setup-grafana/configure-security/)
+- [Prometheus Security Model](https://prometheus.io/docs/operating/security/)
