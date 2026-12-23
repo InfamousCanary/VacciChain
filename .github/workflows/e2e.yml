@@ -72,7 +72,13 @@ jobs:
           exit 1
 
       - name: Run E2E tests
-        run: npx playwright test e2e/issue-vaccination.spec.js --project=chromium
+        run: >-
+          npx playwright test
+          e2e/issue-vaccination.spec.js
+          e2e/consent.spec.js
+          e2e/verification.spec.js
+          e2e/accessibility.spec.js
+          --project=chromium
         working-directory: frontend
         env:
           CI: true
@@ -121,10 +127,18 @@ jobs:
         working-directory: frontend
 
       - name: Run visual regression tests
-        run: npx playwright test e2e/visual.spec.js --project=chromium
+        run: npx playwright test e2e/visual.spec.js --project=chromium --config=playwright.visual.config.js
         working-directory: frontend
         env:
           CI: true
+
+      - name: Upload Playwright report
+        if: always()
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: visual-playwright-report
+          path: frontend/playwright-report/
+          retention-days: 14
 
       - name: Upload visual diff artifacts
         if: failure()

@@ -1,13 +1,145 @@
 /**
- * Visual regression tests for NFTCard, VerificationBadge, and Landing page.
+ * Visual regression tests for NFTCard, VerificationBadge, and Landing page,
+ * plus responsive snapshots of the landing, issuer, patient, analytics and
+ * verification screens at representative mobile / tablet / desktop widths.
  *
- * Run once to generate baselines:
- *   npx playwright test e2e/visual.spec.js --update-snapshots
+ * Determinism
+ * -----------
+ * Every snapshot is captured against deterministic, mocked API responses
+ * (see `mockApi` below), a fixed clock (`FIXED_NOW`) and with CSS animations /
+ * transitions disabled. No live backend data or time-varying values are ever
+ * embedded in a baseline image.
  *
- * Subsequent runs compare against committed baselines and fail on visual diffs.
- * Diff images are uploaded as CI artifacts (see .github/workflows/ci.yml).
+ * Baseline update workflow (review-gated)
+ * ---------------------------------------
+ * 1. Baselines live in `frontend/e2e/visual.spec.js-snapshots/` and are
+ *    committed to the repository.
+ * 2. To (re)generate baselines, run explicitly:
+ *      npx playwright test e2e/visual.spec.js --update-snapshots
+ * 3. Snapshot updates MUST be submitted in their own PR (or clearly separated
+ *    commit) and require review by a frontend reviewer before merge. Reviewers
+ *    inspect the diff images to confirm the change is intentional.
+ * 4. CI never runs with `--update-snapshots`; it compares against committed
+ *    baselines and fails on visual diffs. Diff images are uploaded as CI
+ *    artifacts (see .github/workflows/ci.yml).
  */
 import { test, expect } from '@playwright/test';
+
+// ── determinism helpers ───────────────────────────────────────────────────────
+
+/** Fixed clock so relative dates / timestamps never drift between runs. */
+const FIXED_NOW = new Date('2024-06-01T12:00:00.000Z');
+
+/** Representative viewport widths for responsive coverage. */
+const VIEWPORTS = [
+  { name: 'mobile', width: 375, height: 812 },
+  { name: 'tablet', width: 768, height: 1024 },
+  { name: 'desktop', width: 1280, height: 800 },
+];
+
+/** Deterministic fixture records returned by the mocked API. */
+const FIXTURE_RECORDS = [
+  {
+    token_id: 1,
+    vaccine_name: 'COVID-19 mRNA',
+    date_administered: '2024-01-15',
+    issuer: 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN',
+    dose_number: 1,
+    dose_series: 2,
+    status: 'valid',
+  },
+  {
+    token_id: 2,
+    vaccine_name: 'Influenza',
+    date_administered: '2023-10-02',
+    issuer: 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN',
+    dose_number: 1,
+    dose_series: 1,
+    status: 'valid',
+  },
+];
+
+/** Deterministic analytics payload. */
+const FIXTURE_ANALYTICS = {
+  total_records: 2,
+  verified_records: 2,
+  revoked_records: 0,
+  issuers: 1,
+  by_month: [
+    { month: '2023-10', count: 1 },
+    { month: '2024-01', count: 1 },
+  ],
+};
+
+/**
+ * Freeze time and disable animations/transitions so screenshots are stable.
+ * Must be registered before any navigation.
+ */
+async function freezeTimeAndAnimations(context) {
+  await context.addInitScript((nowIso) => {
+    const fixed = new Date(nowIso).valueOf();
+    const RealDate = Date;
+    // eslint-disable-next-line no-global-assign
+    Date = class extends RealDate {
+      constructor(...args) {
+        if (args.length === 0) super(fixed);
+        else super(...args);
+      }
+      static now() {
+        return fixed;
+      }
+    };
+    // Disable CSS animations/transitions/caret once the document exists.
+    const style = document.createElement('style');
+    style.setAttribute('data-visual-determinism', 'true');
+    style.textContent = `
+      *, *::before, *::after {
+        animation: none !important;
+        transition: none !important;
+        caret-color: transparent !important;
+        scroll-behavior: auto !important;
+      }
+    `;
+    const attach = () => {
+      if (document.head && !document.head.querySelector('style[data-visual-determinism]')) {
+        document.head.appendChild(style);
+      }
+    };
+    if (document.head) attach();
+    else document.addEventListener('DOMContentLoaded', attach);
+  }, FIXED_NOW.toISOString());
+}
+
+/**
+ * Mock all backend API calls with deterministic fixture data so no live or
+ * time-varying data is embedded in snapshots.
+ */
+async function mockApi(context) {
+  await context.route('**/api/**', async (route) => {
+    const url = route.request().url();
+    let body = {};
+    if (/analytics/i.test(url)) {
+      body = FIXTURE_ANALYTICS;
+    } else if (/verify/i.test(url)) {
+      body = { verified: true, record: FIXTURE_RECORDS[0] };
+    } else if (/issuer/i.test(url)) {
+      body = { records: FIXTURE_RECORDS };
+    } else {
+      body = { records: FIXTURE_RECORDS };
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(body),
+    });
+  });
+}
+
+/** Apply the shared determinism setup (clock, animations, API mocks). */
+async function setupDeterministicEnv(context) {
+  await freezeTimeAndAnimations(context);
+  await mockApi(context);
+}
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
@@ -27,11 +159,47 @@ async function stubFreighter(context) {
 test.describe('Visual — Landing page', () => {
   test('matches baseline', async ({ page, context }) => {
     await stubFreighter(context);
+    await setupDeterministicEnv(context);
     await page.goto('/');
     // Wait for fonts / animations to settle
     await page.waitForLoadState('networkidle');
     await expect(page).toHaveScreenshot('landing.png', { fullPage: true });
   });
+});
+
+// ── Responsive coverage across key screens ────────────────────────────────────
+
+/** Key screens that must be covered at representative viewport widths. */
+const RESPONSIVE_SCREENS = [
+  { name: 'landing', path: '/' },
+  { name: 'issuer', path: '/issuer' },
+  { name: 'patient', path: '/patient' },
+  { name: 'analytics', path: '/analytics' },
+  {
+    name: 'verification',
+    path: '/verify/GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN',
+  },
+];
+
+test.describe('Visual — Responsive screens', () => {
+  for (const screen of RESPONSIVE_SCREENS) {
+    for (const vp of VIEWPORTS) {
+      test(`${screen.name} @ ${vp.name} (${vp.width}px) matches baseline`, async ({
+        page,
+        context,
+      }) => {
+        await stubFreighter(context);
+        await setupDeterministicEnv(context);
+        await page.setViewportSize({ width: vp.width, height: vp.height });
+        await page.goto(screen.path);
+        await page.waitForLoadState('networkidle');
+        await expect(page).toHaveScreenshot(
+          `responsive-${screen.name}-${vp.name}.png`,
+          { fullPage: true },
+        );
+      });
+    }
+  }
 });
 
 // ── NFTCard component ─────────────────────────────────────────────────────────
@@ -44,6 +212,7 @@ test.describe('Visual — NFTCard', () => {
    */
   test('default state matches baseline', async ({ page, context }) => {
     await stubFreighter(context);
+    await setupDeterministicEnv(context);
 
     // Inject a fixture record so the card renders without a live backend
     await context.addInitScript(() => {
@@ -85,6 +254,7 @@ test.describe('Visual — NFTCard', () => {
 test.describe('Visual — VerificationBadge', () => {
   test('verified state matches baseline', async ({ page, context }) => {
     await stubFreighter(context);
+    await setupDeterministicEnv(context);
     // Navigate to the verify page with a known wallet address
     await page.goto('/verify/GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN');
     await page.waitForLoadState('networkidle');
@@ -99,6 +269,7 @@ test.describe('Visual — VerificationBadge', () => {
 
   test('not-found state matches baseline', async ({ page, context }) => {
     await stubFreighter(context);
+    await setupDeterministicEnv(context);
     await page.goto('/verify/GBQVLZE4XCNDFW4YVKXNHX65IKJDQB3ZUQPQPFIJN5DCEVVNAQMTB6W');
     await page.waitForLoadState('networkidle');
 
@@ -173,6 +344,7 @@ test.describe('A11y — color-independent status cues', () => {
   for (const state of STATUS_STATES) {
     test(`${state.name}: exposes textual label and accessible name`, async ({ page, context }) => {
       await stubFreighter(context);
+      await setupDeterministicEnv(context);
       await page.goto(state.url);
       await page.waitForLoadState('networkidle');
 
@@ -210,6 +382,7 @@ test.describe('A11y — color-independent status cues', () => {
     for (const sim of CVD_SIMULATIONS) {
       test(`${state.name}: screenshot under ${sim.name} simulation`, async ({ page, context }) => {
         await stubFreighter(context);
+        await setupDeterministicEnv(context);
         await page.goto(state.url);
         await page.waitForLoadState('networkidle');
 
@@ -233,6 +406,7 @@ test.describe('A11y — color-independent status cues', () => {
 
     test(`${state.name}: screenshot under forced-colors mode`, async ({ page, context }) => {
       await stubFreighter(context);
+      await setupDeterministicEnv(context);
       await page.emulateMedia({ forcedColors: 'active' });
       await page.goto(state.url);
       await page.waitForLoadState('networkidle');
@@ -257,6 +431,7 @@ test.describe('A11y — color-independent status cues', () => {
 test.describe('A11y — record card status cues', () => {
   test('record card exposes validity text and icon', async ({ page, context }) => {
     await stubFreighter(context);
+    await setupDeterministicEnv(context);
     await context.addInitScript(() => {
       window.__VACCICHAIN_FIXTURE__ = {
         token_id: 1,
@@ -287,6 +462,7 @@ test.describe('A11y — record card status cues', () => {
 
   test('record card screenshot under achromatopsia simulation', async ({ page, context }) => {
     await stubFreighter(context);
+    await setupDeterministicEnv(context);
     await page.goto('/patient');
     await page.waitForLoadState('networkidle');
 
@@ -299,6 +475,7 @@ test.describe('A11y — record card status cues', () => {
 
   test('record card screenshot under forced-colors mode', async ({ page, context }) => {
     await stubFreighter(context);
+    await setupDeterministicEnv(context);
     await page.emulateMedia({ forcedColors: 'active' });
     await page.goto('/patient');
     await page.waitForLoadState('networkidle');
